@@ -1,0 +1,44 @@
+[package]
+name = "el-signal-rs"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+libsqlite3-sys = { version = "0.36", default-features = false }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "uuid"] }
+presage = { git = "https://github.com/veselinovic/presage", rev = "03d5ae44761bcd7a55e68f219514d5e471d7ccf8" }
+presage-store-sqlite = { git = "https://github.com/veselinovic/presage", rev = "03d5ae44761bcd7a55e68f219514d5e471d7ccf8" }
+tokio = { version = "1", features = ["rt","macros","sync","time","io-util","io-std","process"] }
+futures = "0.3"
+prost = "0.14"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+qrcode = { version = "0.14", default-features = false }
+sha2 = "0.10"
+zeroize = "1"
+directories = "6"
+chrono = "0.4"
+tempfile = "3"
+reqwest = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 3
+
+[profile.dev]
+debug = 0
+strip = "none"
+
+# Stripping proc-macro dylibs (sqlx-macros) breaks loading them on recent
+# macOS ("mis-aligned LINKEDIT string pool"). The helper itself is still stripped.
+[profile.release.build-override]
+strip = "none"
+
+[patch.crates-io]
+libsqlite3-sys = { git = "https://github.com/whisperfish/rusqlite", branch = "sqlcipher-custom-crypto" }
