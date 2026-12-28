@@ -10,6 +10,9 @@ An experimental [Signal](https://signal.org/) client for Emacs. Keep the officia
 
 Run `make demo` to open a separate Emacs with a sample conversation and a draft. It works offline without the Rust helper or an account. Use `make demo EMACS="emacs -nw"` for a terminal preview.
 
+![Opening Anna’s conversation from the inbox and typing “See you tomorrow!” in terminal Emacs](./screenshots/preview.gif)
+
+
 The `*Signal*` inbox shows recent conversations. In graphical Emacs with PNG support, contact photos and group icons appear before the names. Click a row or use `n`, `p` and `RET` to open the chat below the overview. Press `C-c C-b` to focus the overview while keeping the chat visible. Opening another conversation reuses the lower window and preserves each draft. Short windows show one buffer at a time.
 
 Signal uses your default Emacs fonts and inherits colors from the active theme, including when you switch themes with a chat open. Use `M-x customize-group RET el-signal` to customize individual faces. The status line shows **E2EE** only while connected. The offline preview cannot send messages.
