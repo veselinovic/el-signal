@@ -17,6 +17,8 @@ The `*Signal*` inbox shows recent conversations. In graphical Emacs with PNG sup
 
 Signal uses your default Emacs fonts and inherits colors from the active theme, including when you switch themes with a chat open. Use `M-x customize-group RET el-signal` to customize individual faces. The status line shows **E2EE** only while connected. The offline preview cannot send messages.
 
+The mode line shows a blue Signal icon and the total number of unread messages across chats. Opening a chat clears its count. The indicator disappears at zero. Terminals and displays without SVG support show text such as `Signal 3`. Set `el-signal-mode-line` to nil to hide it.
+
 ## Start a session
 
 Use Emacs 29 or newer with native JSON support, recent stable Rust and Cargo, Git, Make, a C/C++ toolchain, CMake, pkg-config, OpenSSL development headers, and protoc. The initial build fetches the Git and crates.io dependencies recorded in `Cargo.lock`. The intended platforms are macOS and Linux.

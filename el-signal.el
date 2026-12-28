@@ -77,6 +77,8 @@ folders: running an old copy of the database breaks Signal sessions."
 (defvar el-signal--buffers (make-hash-table :test 'equal))
 (defvar el-signal--unread (make-hash-table :test 'equal))
 (defvar el-signal--indicator nil)
+;; Allow the mode line to render the image and face on this internal string.
+(put 'el-signal--indicator 'risky-local-variable t)
 (defconst el-signal--inbox "*Signal*")
 (defconst el-signal--qr "*Signal Link*")
 (defvar el-signal--inbox-buffer nil)
@@ -521,6 +523,34 @@ Clear the composer if it still holds the unchanged text of an edit."
     (set-buffer-modified-p nil)
     (el-signal--next-preview)))
 
+(defface el-signal-mode-line-unread
+  '((((class color) (background dark)) :foreground "#82b0ff" :weight bold)
+    (((class color)) :foreground "#215dc9" :weight bold)
+    (t :weight bold))
+  "Unread Signal message count in the mode line."
+  :group 'el-signal)
+
+(defconst el-signal--mode-line-svg
+  "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'>
+     <path fill='none' stroke='#3875ef' stroke-width='1.6' stroke-dasharray='3 1.5'
+           d='M3 17 A10 10 0 1 1 7 21 L1.7 22.3 Z'/>
+     <path fill='#3875ef' d='M5.8 16 A7.4 7.4 0 1 1 8 18.2 L5 19 Z'/>
+   </svg>"
+  "Signal speech bubble for the mode line.")
+
+(defun el-signal--unread-label (total)
+  "Return a mode-line label for TOTAL unread messages, or nil."
+  (when (and el-signal-mode-line (> total 0))
+    (let* ((icon (and (display-images-p) (image-type-available-p 'svg)
+                      (create-image el-signal--mode-line-svg 'svg t
+                                    :ascent 'center :height (frame-char-height))))
+           (label (propertize (format " Signal %d" total)
+                              'face 'el-signal-mode-line-unread
+                              'help-echo (format "Unread Signal messages: %d" total))))
+      (when icon
+        (put-text-property 1 7 'display icon label))
+      label)))
+
 (defun el-signal--update ()
   (let ((total 0) rows)
     (maphash
@@ -536,8 +566,7 @@ Clear the composer if it still holds the unchanged text of an edit."
                                    (el-signal--summary last)))
                  rows))))
      el-signal--chats)
-    (setq el-signal--indicator
-          (when (and el-signal-mode-line (> total 0)) (format " Signal[%d]" total)))
+    (setq el-signal--indicator (el-signal--unread-label total))
     (when-let* ((buf (el-signal--current-inbox)))
       (with-current-buffer buf
         (setq tabulated-list-entries
@@ -1023,7 +1052,7 @@ emoji are accepted as well."
   (el-signal--private)
   (el-signal--style)
   (setq-local header-line-format '("  " (:propertize el-signal--title face el-signal-title))
-              mode-line-format '("  " el-signal--status
+              mode-line-format '("  " el-signal--status el-signal--indicator
                                  (:eval (when (equal el-signal--status "Connected") "    E2EE"))
                                  (:eval (el-signal--chat-timer))
                                  "   " el-signal--delivery " " el-signal--action-label
