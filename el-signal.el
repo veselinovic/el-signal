@@ -83,6 +83,7 @@ folders: running an old copy of the database breaks Signal sessions."
 (defconst el-signal--qr "*Signal Link*")
 (defvar el-signal--inbox-buffer nil)
 (defvar el-signal--qr-buffer nil)
+(defvar el-signal--info-buffer nil)
 
 (defun el-signal--current-inbox ()
   "Find the session inbox even when the user has renamed its buffer."
@@ -593,11 +594,18 @@ Clear the composer if it still holds the unchanged text of an edit."
           (puthash key count el-signal--unread)
         (remhash key el-signal--unread)))))
 
+(defun el-signal--close-hidden-info ()
+  (when (and (buffer-live-p el-signal--info-buffer)
+             (not (gethash (buffer-local-value 'el-signal--chat el-signal--info-buffer)
+                           el-signal--chats)))
+    (kill-buffer el-signal--info-buffer)))
+
 (defun el-signal--hide-chat (key)
   "Discard the transcript for KEY when it leaves the visible inbox.
 The helper stops sending changes for hidden chats, including expirations."
   (remhash key el-signal--chats)
   (remhash key el-signal--unread)
+  (el-signal--close-hidden-info)
   (when-let* ((buf (gethash key el-signal--buffers))
               ((buffer-live-p buf)))
     (with-current-buffer buf
@@ -614,6 +622,7 @@ The helper stops sending changes for hidden chats, including expirations."
   (clrhash el-signal--chats)
   (clrhash el-signal--unread)
   (mapc #'el-signal--record-chat chats)
+  (el-signal--close-hidden-info)
   (maphash (lambda (key _buf)
              (unless (gethash key el-signal--chats) (el-signal--hide-chat key)))
            el-signal--buffers)
@@ -631,6 +640,7 @@ The helper stops sending changes for hidden chats, including expirations."
   "<mouse-1>" #'el-signal--click-chat
   "RET" #'el-signal-open-chat
   "c" #'el-signal-new-chat
+  "i" #'el-signal-info
   "g" #'el-signal-refresh
   "n" #'next-line
   "p" #'previous-line)
@@ -657,7 +667,7 @@ The helper stops sending changes for hidden chats, including expirations."
   (setq tabulated-list-format [("New" 5 nil) ("Conversation" 26 nil)
                                ("Time" 13 nil) ("Last message" 0 nil)]
         tabulated-list-padding 1)
-  (setq-local mode-line-process '("  " el-signal--status "   c New chat   RET Open"))
+  (setq-local mode-line-process '("  " el-signal--status "   c New chat   RET Open   i Info"))
   (tabulated-list-init-header))
 
 (defun el-signal--chat-window (overview)
@@ -1124,6 +1134,7 @@ emoji are accepted as well."
   "C-c C-b" #'el-signal-inbox
   "C-c C-p" #'el-signal-load-older
   "C-c :" #'el-signal-insert-emoji
+  "C-c i" #'el-signal-info
   "C-c p" #'el-signal-create-poll
   "C-c v" #'el-signal-vote
   "C-c x" #'el-signal-end-poll
@@ -1174,16 +1185,143 @@ emoji are accepted as well."
     (el-signal--mark-read)
     (el-signal--history)))
 
-(defun el-signal-new-chat ()
-  "Choose a contact or existing group with completion."
-  (interactive)
+(defun el-signal--read-chat (prompt)
   (let (choices)
     (maphash (lambda (key chat)
                (push (cons (format "%s  [%s]" (el-signal--label (alist-get 'name chat))
                                    (string-limit key 10 t)) key) choices))
              el-signal--chats)
     (unless choices (user-error "Waiting for synchronized contacts"))
-    (el-signal-open-chat (cdr (assoc (completing-read "Signal chat: " choices nil t nil t) choices)))))
+    (cdr (assoc (completing-read prompt choices nil t nil t) choices))))
+
+(defun el-signal-new-chat ()
+  "Choose a contact or existing group with completion."
+  (interactive)
+  (el-signal-open-chat (el-signal--read-chat "Signal chat: ")))
+
+(defvar-keymap el-signal-info-mode-map
+  :parent special-mode-map
+  "g" #'el-signal-info
+  "q" (lambda () (interactive) (quit-window t)))
+
+(define-derived-mode el-signal-info-mode special-mode "Signal Info"
+  "View local conversation details.  Press g to refresh and q to return."
+  (el-signal--private)
+  (el-signal--style)
+  (visual-line-mode 1))
+
+(defun el-signal--info-field (label value)
+  (when value
+    (let ((text (string-trim (el-signal--label (format "%s" value)))))
+      (unless (string-empty-p text)
+        (insert (propertize (concat label "  ") 'face 'el-signal-muted) text "\n")))))
+
+(defun el-signal--info-person (person)
+  (let ((name (alist-get 'name person)) (id (alist-get 'id person)))
+    (if (equal name id) id (format "%s  [%s]" name id))))
+
+(defun el-signal--info-members (title members)
+  (insert (propertize (format "\n%s (%d)\n" title (length members)) 'face 'el-signal-title))
+  (dolist (member members)
+    (let ((role (alist-get 'role member)))
+      (el-signal--info-field
+       (pcase role ("Default" "Member") ('nil "Request") (_ role))
+       (el-signal--info-person (alist-get 'person member))))
+    (el-signal--info-field "  Label" (string-join (delq nil (list (alist-get 'emoji member)
+                                                                 (alist-get 'label member))) " "))
+    (el-signal--info-field "  Joined at revision" (alist-get 'joined member))
+    (when-let* ((by (alist-get 'invited_by member)))
+      (el-signal--info-field "  Invited by" (el-signal--info-person by)))
+    (when-let* ((ts (alist-get 'ts member)) ((> ts 0)))
+      (el-signal--info-field "  Date" (el-signal--time ts t)))))
+
+(defun el-signal--info-group (info)
+  (el-signal--info-field "Description" (alist-get 'description info))
+  (el-signal--info-field "Revision" (alist-get 'revision info))
+  (when-let* ((permissions (alist-get 'permissions info)))
+    (insert (propertize "\nPermissions\n" 'face 'el-signal-title))
+    (dolist (field '((attributes . "Edit group details") (members . "Add members")
+                     (member_label . "Edit member labels") (add_from_invite_link . "Join by link")))
+      (let ((access (alist-get (car field) permissions)))
+        (el-signal--info-field
+         (cdr field)
+         (pcase access
+           ("Any" "Anyone") ("Member" "Members")
+           ("Administrator" (if (eq (car field) 'add_from_invite_link)
+                                "Admin approval required" "Admins"))
+           ("Unsatisfiable" "Disabled") (_ "Unknown"))))))
+  (el-signal--info-members "Members" (alist-get 'members info))
+  (el-signal--info-members "Pending invitations" (alist-get 'invited info))
+  (el-signal--info-members "Join requests" (alist-get 'requests info)))
+
+(defun el-signal--info-contact (info)
+  (el-signal--info-field "Phone" (or (alist-get 'phone info) "Unavailable"))
+  (el-signal--info-field "Profile name" (alist-get 'profile_name info))
+  (el-signal--info-field "About" (string-join (delq nil (list (alist-get 'about_emoji info)
+                                                             (alist-get 'about info))) " "))
+  (el-signal--info-field "Profile fetched" (el-signal--time (alist-get 'profile_fetched info) t))
+  (el-signal--info-field "Verification" (or (alist-get 'verification info) "Unknown"))
+  (when (assq 'unrestricted_sealed_sender info)
+    (el-signal--info-field "Sealed sender from anyone"
+                           (if (alist-get 'unrestricted_sealed_sender info) "Yes" "No")))
+  (el-signal--info-field "Timer version" (alist-get 'timer_version info))
+  (el-signal--info-field "Inbox position" (alist-get 'inbox_position info))
+  (when (assq 'shared_groups info)
+    (let ((groups (alist-get 'shared_groups info)))
+      (insert (propertize (format "\nShared groups (%d)\n" (length groups)) 'face 'el-signal-title))
+      (dolist (name groups) (insert "  " (el-signal--label name) "\n")))))
+
+(defun el-signal--insert-info (key info)
+  (let* ((group (equal (alist-get 'kind info) "group"))
+         (timer (alist-get 'timer info))
+         (last (alist-get 'last (gethash key el-signal--chats))))
+    (when-let* ((inbox (el-signal--current-inbox))
+                (avatar (gethash key (buffer-local-value 'el-signal--avatars inbox)))
+                ((consp avatar)))
+      (insert-image avatar)
+      (insert "  "))
+    (insert (propertize (el-signal--label (alist-get 'name info)) 'face 'el-signal-title)
+            (if group "  ·  Group\n\n" "  ·  Contact\n\n"))
+    (el-signal--info-field (cond (group "Local group ID")
+                                 ((string-prefix-p "PNI:" key) "Phone number ID")
+                                 (t "Account ID")) key)
+    (el-signal--info-field "Unread" (gethash key el-signal--unread 0))
+    (el-signal--info-field "Last message" (el-signal--time (alist-get 'ts last) t))
+    (el-signal--info-field "Disappearing messages"
+                           (cond ((null timer) "Unknown")
+                                 ((zerop timer) "Off")
+                                 (t (format-seconds "%dd %hh %mm %ss%z" timer))))
+    (if group (el-signal--info-group info) (el-signal--info-contact info))))
+
+(defun el-signal-info (&optional key)
+  "Show local details for the current contact or group, or for KEY.
+With a prefix argument, choose from all synchronized conversations."
+  (interactive (list (when current-prefix-arg (el-signal--read-chat "Signal info: "))))
+  (let ((key (or key el-signal--chat
+                 (and (derived-mode-p 'el-signal-inbox-mode) (tabulated-list-get-id))
+                 (el-signal--read-chat "Signal info: "))))
+    (unless (gethash key el-signal--chats) (user-error "Conversation unavailable"))
+    (unless (buffer-live-p el-signal--info-buffer)
+      (setq el-signal--info-buffer (generate-new-buffer "*Signal Info*"))
+      (with-current-buffer el-signal--info-buffer (el-signal-info-mode)))
+    (let ((buf el-signal--info-buffer))
+      (with-current-buffer buf
+        (setq el-signal--chat key)
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert "Loading Signal info…")))
+      (el-signal--request
+       "info" `((chat . ,key))
+       (lambda (info err)
+         (when (and (buffer-live-p buf) (equal key (buffer-local-value 'el-signal--chat buf)))
+           (with-current-buffer buf
+             (let ((inhibit-read-only t))
+               (erase-buffer)
+               (if err (insert "Conversation details unavailable.")
+                 (el-signal--insert-info key info))
+               (goto-char (point-min)))))))
+      (unless (eq buf (current-buffer))
+        (pop-to-buffer-same-window buf)))))
 
 (defun el-signal--feedback (event)
   (let ((buf (gethash (alist-get 'chat event) el-signal--buffers))

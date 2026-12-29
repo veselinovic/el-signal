@@ -32,6 +32,20 @@
 
 (defun el-signal-preview--request (op &optional args cb)
   (pcase op
+    ("info"
+     (let* ((key (alist-get 'chat args))
+            (name (el-signal--chat-name key)))
+       (funcall cb
+                (if (member name '("Family" "Dev group"))
+                    `((kind . "group") (name . ,name) (description . "Offline preview")
+                      (revision . 4) (timer . 86400)
+                      (members . (((person . ((name . "You") (id . "preview-me")))
+                                   (role . "Administrator") (joined . 1))
+                                  ((person . ((name . "Anna") (id . "preview-Anna")))
+                                   (role . "Default") (joined . 3)))))
+                  `((kind . "contact") (name . ,name) (timer . 0)
+                    (about . "Offline preview") (shared_groups . ("Family" "Dev group"))))
+                nil)))
     ("history" (funcall cb (when (equal "preview-Anna" (alist-get 'chat args))
                              el-signal-preview--messages) nil))
     ("refresh" (funcall cb el-signal-preview--chats nil))
