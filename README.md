@@ -89,6 +89,8 @@ Run `M-x el-signal` to start or return to the inbox. The helper uses a private s
 | Message | `C-c C-r`, `C-c C-e` | Reply or edit, then send with `C-c C-c` |
 | Chat | `C-c C-k` | Cancel the pending action and keep the draft text |
 | Message | `M-x el-signal-react`, `M-x el-signal-delete` | React or request deletion of your message for everyone |
+| Group chat | `C-c p` | Create a poll |
+| Poll | `C-c v`, `C-c x` | Vote or change your vote, end your own poll |
 | Session | `M-x el-signal-disconnect` | Stop the helper and clear the chat buffers |
 | Session | `M-x el-signal-unlink` | Revoke this linked device and archive its encrypted data |
 
@@ -99,6 +101,8 @@ Playback requires FFmpeg’s `ffplay` on Emacs’s `exec-path`. Only one clip pl
 In graphical Emacs with PNG support, open chats automatically fetch JPEG, PNG, GIF and WebP attachments up to 8 MiB once connected. The helper generates previews up to 320 × 240 pixels, one at a time per chat. Emacs can animate GIFs when GIF support is available. With FFmpeg installed it can also preview MP4 attachments marked as looping GIFs. Conversion uses a private temporary plaintext file that is removed when conversion ends. If a preview fails, click **Retry image** to try again. Click a thumbnail or **Open original** to open the original file at 100% in a separate Emacs Image mode buffer. Supported images up to 25 MiB can open even without a thumbnail. Press `q` to close it and return to your chat. Use **Save attachment** to save a copy. The save button and `C-c C-d` also work in terminal Emacs and when a preview fails.
 
 When an edit arrives before its original, the encrypted database holds the newest eligible edit for that conversation, author and timestamp. Pending edits stay out of history and unread counts. The helper keeps up to 1,024 pending edits, ignores entries older than seven days and cleans them up on startup and when queuing new edits. A deletion or an excluded original clears its pending edit.
+
+In a group, press `C-c p` to enter a question and 2–10 options. Press RET on a blank option to finish, choose whether to allow multiple answers, then confirm. Each option shows its vote count and `[x]` marks your choices. Press `C-c v` on the poll to vote. For multiple answers, toggle the choices and select **Submit**. Choose **Withdraw vote** to clear your vote. The creator can close the poll with `C-c x`. Results stay visible after closing. Polls cannot be edited.
 
 Replies show the original sender and a short excerpt from local history. Edits update the excerpt. Deleted or missing originals show **Original unavailable**. Reactions appear beneath the message, with a count for repeated emoji. Press `C-c ;` (or `M-x el-signal-react`) on a message to add, change or remove your reaction. Press `C-c :` to insert an emoji into the draft. Both open a picker that searches every emoji by name, with recent picks and `el-signal-quick-emoji` listed first. You can also type or paste an emoji at the prompt.
 

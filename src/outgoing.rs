@@ -13,7 +13,9 @@ use presage::{
     libsignal_service::{content::ContentBody, protocol::ServiceId, sender::AttachmentSpec},
     proto::{
         AttachmentPointer, DataMessage, EditMessage, GroupContextV2,
-        data_message::{Delete, Quote, Reaction},
+        data_message::{
+            Delete, PollCreate, PollTerminate, PollVote, ProtocolVersion, Quote, Reaction,
+        },
     },
     store::{ContentsStore, Thread},
 };
@@ -35,6 +37,18 @@ const PREVIEW_SIZE: (u32, u32) = (320, 240);
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
+    Poll {
+        question: String,
+        options: Vec<String>,
+        multiple: bool,
+    },
+    Vote {
+        target: MessageRef,
+        choices: Vec<u32>,
+    },
+    EndPoll {
+        target: MessageRef,
+    },
     Attach {
         path: PathBuf,
     },
@@ -475,7 +489,35 @@ pub async fn compose(
     let Some(action) = action else {
         return Ok(data.into());
     };
+    if matches!(
+        action,
+        Action::Poll { .. } | Action::Vote { .. } | Action::EndPoll { .. }
+    ) {
+        if !matches!(thread, Thread::Group(_)) || data.body.is_some() {
+            return Err("Send polls separately in a group chat");
+        }
+        data.required_protocol_version = Some(ProtocolVersion::Polls as u32);
+    }
+    if let Action::Poll {
+        question,
+        options,
+        multiple,
+    } = action
+    {
+        let poll = PollCreate {
+            question: Some(question),
+            options,
+            allow_multiple: Some(multiple),
+        };
+        if !crate::database::polls::valid(&poll) {
+            return Err("Enter a question and 2 to 10 nonempty options");
+        }
+        data.poll_create = Some(poll);
+        return Ok(data.into());
+    }
     let (target, expected_author) = match &action {
+        Action::Poll { .. } => unreachable!(),
+        Action::Vote { target, .. } | Action::EndPoll { target } => target.parts()?,
         Action::Attach { path } => {
             let (spec, bytes) = read_file(path)?;
             data.attachments.push(
@@ -505,12 +547,48 @@ pub async fn compose(
     if original.reaction.is_some() {
         return Err("Choose a message instead of a reaction");
     }
-    if matches!(action, Action::Edit { .. } | Action::Delete { .. })
-        && author != ServiceId::Aci(manager.registration_data().service_ids.aci())
+    if matches!(
+        action,
+        Action::Edit { .. } | Action::Delete { .. } | Action::EndPoll { .. }
+    ) && author != ServiceId::Aci(manager.registration_data().service_ids.aci())
     {
         return Err("Only your own messages can be changed");
     }
     match action {
+        Action::Vote { .. } | Action::EndPoll { .. } => {
+            let poll = original.poll_create.ok_or("Choose a poll")?;
+            let me = manager.registration_data().service_ids.aci();
+            let results = manager
+                .store()
+                .0
+                .poll_results(
+                    thread,
+                    target as i64,
+                    &author.service_id_string(),
+                    me.into(),
+                    &poll,
+                )
+                .await
+                .map_err(|_| "Cannot read poll")?;
+            if results.closed {
+                return Err("Poll already closed");
+            }
+            if let Action::Vote { choices, .. } = action {
+                crate::database::polls::ballot(&poll, &choices).ok_or("Invalid poll selection")?;
+                data.poll_vote = Some(PollVote {
+                    target_sent_timestamp: Some(target),
+                    target_author_aci_binary: Some(
+                        aci_binary(author).ok_or("Invalid poll author")?,
+                    ),
+                    option_indexes: choices,
+                    vote_count: Some(results.version.checked_add(1).ok_or("Vote limit reached")?),
+                });
+            } else {
+                data.poll_terminate = Some(PollTerminate {
+                    target_sent_timestamp: Some(target),
+                });
+            }
+        }
         Action::Reply { .. } => {
             data.quote = Some(Quote {
                 id: Some(target),
@@ -538,6 +616,9 @@ pub async fn compose(
             })
         }
         Action::Edit { .. } => {
+            if original.poll_create.is_some() {
+                return Err("Polls cannot be edited");
+            }
             if !original.attachments.is_empty() {
                 return Err("Edit attachments on the phone");
             }
@@ -562,7 +643,7 @@ pub async fn compose(
                 .map(|(_, version)| version);
             return Ok(edit_body(target, data, original, version));
         }
-        Action::Attach { .. } => unreachable!(),
+        Action::Poll { .. } | Action::Attach { .. } => unreachable!(),
     }
     Ok(data.into())
 }
@@ -846,5 +927,25 @@ mod tests {
                 .unwrap();
             assert!(bytes.starts_with(b"\x89PNG"));
         }
+    }
+    #[test]
+    fn poll_actions_decode_and_validate_selections() {
+        use serde_json::json;
+        let action = serde_json::from_value::<Action>(
+            json!({"kind":"poll","question":"When?","options":["Now","Later"],"multiple":true}),
+        );
+        assert!(action.is_ok());
+        let poll = presage::proto::data_message::PollCreate {
+            question: Some("When?".into()),
+            options: vec!["Now".into(), "Later".into()],
+            allow_multiple: Some(true),
+        };
+        assert_eq!(crate::database::polls::ballot(&poll, &[0, 1]), Some(3));
+        assert_eq!(crate::database::polls::ballot(&poll, &[1, 1]), None);
+        assert!(
+            serde_json::from_value::<Action>(json!({"kind":"vote","target":42,"choices":[]}))
+                .is_ok()
+        );
+        assert!(serde_json::from_value::<Action>(json!({"kind":"end_poll","target":42})).is_ok());
     }
 }

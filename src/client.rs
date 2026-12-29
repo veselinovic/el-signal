@@ -100,6 +100,7 @@ impl Inbox<'_> {
             mine,
             sender,
             text,
+            poll: None,
             files,
             summary,
             previews: vec![],
@@ -170,7 +171,27 @@ impl Inbox<'_> {
                 });
             }
         }
+        let poll = if let ContentBody::DataMessage(data) = &content.body
+            && let Some(poll) = &data.poll_create
+        {
+            Some(
+                self.store
+                    .0
+                    .poll_results(
+                        thread,
+                        content.metadata.client_timestamp.timestamp_millis(),
+                        &content.metadata.sender.service_id_string(),
+                        self.me.into(),
+                        poll,
+                    )
+                    .await
+                    .map_err(|_| STORAGE)?,
+            )
+        } else {
+            None
+        };
         let mut message = Self::message(self.me, &self.names, content)?;
+        message.poll = poll;
         message.quote = quote;
         Ok(message)
     }

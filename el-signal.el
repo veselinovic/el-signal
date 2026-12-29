@@ -464,6 +464,8 @@ Clear the composer if it still holds the unchanged text of an edit."
         (insert (propertize (alist-get 'text item) 'face 'el-signal-body) "\n"))
       (when-let* ((key (el-signal--attachments ts item)))
         (cl-pushnew key el-signal--preview-queue :test #'equal))
+      (when-let* ((poll (alist-get 'poll item)))
+        (el-signal--insert-poll poll))
       (el-signal--insert-reactions item)
       (when mine (el-signal--align-outgoing begin (point)))
       (insert "\n")
@@ -873,6 +875,8 @@ The helper stops sending changes for hidden chats, including expirations."
   (interactive)
   (unless (string-empty-p (el-signal--draft)) (user-error "Finish your draft first"))
   (let ((ts (el-signal--target t)))
+    (when (alist-get 'poll (gethash ts el-signal--messages))
+      (user-error "Polls cannot be edited"))
     (el-signal--set-action `((kind . "edit") (target . ,ts))
                            (concat "Edit " (el-signal--time ts t)))
     (insert (alist-get 'text (gethash ts el-signal--messages)))))
@@ -954,6 +958,81 @@ emoji are accepted as well."
   (interactive (list (el-signal--read-emoji "Insert emoji: ")))
   (when (< (point) el-signal--composer) (goto-char (point-max)))
   (insert emoji))
+
+(defun el-signal--insert-poll (poll)
+  (insert (propertize
+           (concat (if (alist-get 'closed poll) "Poll closed" "Poll · C-c v to vote")
+                   (if (alist-get 'multiple poll) " · multiple choices" " · single choice"))
+           'face 'el-signal-muted) "\n")
+  (cl-loop for option in (alist-get 'options poll)
+           for count in (alist-get 'counts poll)
+           for i from 0
+           do (insert (format "  [%s] %s · %d\n"
+                              (if (memq i (alist-get 'mine poll)) "x" " ")
+                              (el-signal--label option) count))))
+
+(defun el-signal-create-poll ()
+  "Create a group poll without changing the current draft."
+  (interactive)
+  (unless (string-prefix-p "group-" (or el-signal--chat ""))
+    (user-error "Choose a group chat"))
+  (let ((question (string-trim (read-string "Poll question: " nil t)))
+        options)
+    (when (string-empty-p question) (user-error "Enter a question"))
+    (cl-loop for i from 1 to 10
+             for option = (string-trim
+                           (read-string (format "Option %d%s: " i (if (> i 2) " (RET to finish)" ""))
+                                        nil t))
+             until (string-empty-p option)
+             do (push option options))
+    (when (< (length options) 2) (user-error "Enter at least two options"))
+    (let ((multiple (y-or-n-p "Allow multiple choices? ")))
+      (when (yes-or-no-p (format "Send poll with %d options? " (length options)))
+        (el-signal--immediate
+         `((kind . "poll") (question . ,question) (options . ,(vconcat (nreverse options)))
+           (multiple . ,(if multiple t :false))))))))
+
+(defun el-signal--open-poll (target)
+  (let ((poll (alist-get 'poll (gethash target el-signal--messages))))
+    (unless poll (user-error "Choose a poll"))
+    (when (alist-get 'closed poll) (user-error "Poll already closed"))
+    poll))
+
+(defun el-signal-vote ()
+  "Vote on the poll at point, replace your vote, or withdraw it."
+  (interactive)
+  (let* ((target (el-signal--target))
+         (poll (el-signal--open-poll target))
+         (multiple (alist-get 'multiple poll))
+         (choices (copy-sequence (alist-get 'mine poll)))
+         (options (cl-loop for option in (alist-get 'options poll) for i from 1
+                           collect (format "%d. %s" i (el-signal--label option))))
+         done)
+    (while (not done)
+      (let* ((labels (cl-loop for option in options for i from 0
+                              collect (if (and multiple (memq i choices))
+                                          (concat "[x] " option) option)))
+             (answer (completing-read
+                      (if multiple "Toggle choice or submit: " "Vote: ")
+                      (append labels (when multiple '("Submit"))
+                              (when (alist-get 'mine poll) '("Withdraw vote"))) nil t nil t))
+             (index (cl-position answer labels :test #'equal)))
+        (cond ((equal answer "Withdraw vote") (setq choices nil done t))
+              ((equal answer "Submit") (setq done t))
+              ((null index) (user-error "Choose an option"))
+              ((not multiple) (setq choices (list index) done t))
+              ((memq index choices) (setq choices (delq index choices)))
+              (t (push index choices)))))
+    (el-signal--immediate `((kind . "vote") (target . ,target)
+                            (choices . ,(vconcat (sort choices #'<)))))))
+
+(defun el-signal-end-poll ()
+  "Close your poll at point."
+  (interactive)
+  (let ((target (el-signal--target t)))
+    (el-signal--open-poll target)
+    (when (yes-or-no-p "End this poll for everyone? ")
+      (el-signal--immediate `((kind . "end_poll") (target . ,target))))))
 
 (defun el-signal-react ()
   "Send, replace or remove a reaction to the message at point."
@@ -1045,6 +1124,9 @@ emoji are accepted as well."
   "C-c C-b" #'el-signal-inbox
   "C-c C-p" #'el-signal-load-older
   "C-c :" #'el-signal-insert-emoji
+  "C-c p" #'el-signal-create-poll
+  "C-c v" #'el-signal-vote
+  "C-c x" #'el-signal-end-poll
   "C-c ;" #'el-signal-react)
 
 (define-derived-mode el-signal-chat-mode fundamental-mode "Signal Chat"

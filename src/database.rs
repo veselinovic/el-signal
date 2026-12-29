@@ -3,6 +3,7 @@
 
 //! Application-owned message writes share Presage's SQLCipher database.
 //! Keep its message columns readable by Presage and extend identity with the sender.
+pub mod polls;
 use presage::{
     libsignal_service::{
         content::Content,
@@ -116,7 +117,14 @@ impl Database {
         }
         let upgrade = layout.len() < COLUMNS.len();
         sqlx::raw_sql(
-            "CREATE TABLE IF NOT EXISTS el_signal_deleted (
+            "CREATE TABLE IF NOT EXISTS el_signal_ballot (
+                thread_id INTEGER NOT NULL, ts INTEGER NOT NULL, author TEXT NOT NULL,
+                actor TEXT NOT NULL, version INTEGER NOT NULL, mask INTEGER NOT NULL,
+                PRIMARY KEY(thread_id,ts,author,actor),
+                FOREIGN KEY(thread_id,ts,author) REFERENCES thread_messages(thread_id,ts,sender_service_id)
+                    ON DELETE CASCADE
+             );
+             CREATE TABLE IF NOT EXISTS el_signal_deleted (
                 thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
                 ts INTEGER NOT NULL, author TEXT NOT NULL,
                 PRIMARY KEY(thread_id,ts,author)
@@ -404,6 +412,13 @@ impl Database {
         else {
             return Err(Error::InvalidFormat);
         };
+        if original.poll_create.is_some() {
+            return Ok(proto::Content {
+                content: Some(DataMessage(original)),
+                ..Default::default()
+            }
+            .encode_to_vec());
+        }
         data.quote = original.quote;
         data.expire_timer = original.expire_timer;
         Ok(edit.encode_to_vec())

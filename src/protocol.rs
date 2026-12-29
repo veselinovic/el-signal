@@ -166,6 +166,8 @@ pub struct Message {
     pub mine: bool,
     pub sender: String,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll: Option<crate::database::polls::Results>,
     pub files: usize,
     pub previews: Vec<usize>,
     pub images: Vec<usize>,

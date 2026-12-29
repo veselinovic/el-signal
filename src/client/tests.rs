@@ -1180,3 +1180,118 @@ mod expiry_client_tests {
         unread.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn poll_history_tracks_latest_ballot_and_creator_close() {
+    use presage::{
+        libsignal_service::prelude::Uuid,
+        proto::{
+            DataMessage,
+            data_message::{PollCreate, PollTerminate, PollVote},
+        },
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::tests::fixture(dir.path()).await;
+    let me = Aci::from(Uuid::from_u128(456));
+    let mut unread = crate::unread::Unread::open(&dir.path().join("device.sqlite"), "fixture", me)
+        .await
+        .unwrap();
+    let thread = Thread::Group([7; 32]);
+    let mut inbox = Inbox {
+        unread: &mut unread,
+        me,
+        store,
+        threads: HashMap::from([(id(&thread), thread.clone())]),
+        names: HashMap::new(),
+    };
+    let mut msg = crate::tests::sample();
+    let creator = msg.metadata.sender;
+    msg.body = DataMessage {
+        poll_create: Some(PollCreate {
+            question: Some("When?".into()),
+            options: vec!["Now".into(), "Later".into()],
+            allow_multiple: Some(false),
+        }),
+        ..Default::default()
+    }
+    .into();
+    inbox
+        .store
+        .save_message(&thread, msg.clone())
+        .await
+        .unwrap();
+    let rows = inbox.history(&id(&thread), None, 50).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["text"], "When?");
+    let end = DataMessage {
+        poll_terminate: Some(PollTerminate {
+            target_sent_timestamp: Some(1000),
+        }),
+        ..Default::default()
+    };
+    msg.metadata.sender = me.into();
+    msg.metadata.client_timestamp = chrono::DateTime::from_timestamp_millis(2000).unwrap();
+    msg.body = end.clone().into();
+    inbox
+        .store
+        .save_message(&thread, msg.clone())
+        .await
+        .unwrap();
+    for (version, choices) in [
+        (2, vec![1]),
+        (1, vec![0]),
+        (3, vec![0, 1]),
+        (4, vec![5]),
+        (5, vec![]),
+        (6, vec![0]),
+        (7, vec![1]),
+    ] {
+        if version == 7 {
+            msg.metadata.sender = creator;
+            msg.body = end.clone().into();
+            inbox
+                .store
+                .save_message(&thread, msg.clone())
+                .await
+                .unwrap();
+            msg.metadata.sender = me.into();
+        }
+        msg.body = DataMessage {
+            poll_vote: Some(PollVote {
+                target_sent_timestamp: Some(1000),
+                target_author_aci_binary: Some(creator.service_id_binary()),
+                vote_count: Some(version),
+                option_indexes: choices,
+            }),
+            ..Default::default()
+        }
+        .into();
+        inbox
+            .store
+            .save_message(&thread, msg.clone())
+            .await
+            .unwrap();
+        let rows = inbox.history(&id(&thread), None, 50).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let poll = &rows[0]["poll"];
+        assert_eq!(poll["closed"], version == 7);
+        assert_eq!(
+            poll["counts"],
+            match version {
+                5 => json!([0, 0]),
+                6 | 7 => json!([1, 0]),
+                _ => json!([0, 1]),
+            }
+        );
+        assert_eq!(
+            poll["mine"],
+            match version {
+                5 => json!([]),
+                6 | 7 => json!([0]),
+                _ => json!([1]),
+            }
+        );
+    }
+    inbox.store.0.close().await.unwrap();
+    unread.close().await.unwrap();
+}

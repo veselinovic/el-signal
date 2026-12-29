@@ -505,7 +505,67 @@ impl ChatStore {
             });
             return Ok(());
         }
-        let Some(body) = text(data) else {
+        if data.poll_vote.is_some() || data.poll_terminate.is_some() {
+            if !matches!(thread, Thread::Group(_)) || target.is_some() {
+                return Ok(());
+            }
+            let (ts, creator) = if let Some(end) = data.poll_terminate {
+                (end.target_sent_timestamp(), author)
+            } else if let Some(vote) = &data.poll_vote {
+                let Some(creator @ ServiceId::Aci(_)) =
+                    ServiceId::parse_from_service_id_binary(vote.target_author_aci_binary())
+                else {
+                    return Ok(());
+                };
+                (vote.target_sent_timestamp(), creator)
+            } else {
+                return Ok(());
+            };
+            if ts == 0 || ts > i64::MAX as u64 {
+                return Ok(());
+            }
+            let Some(original) = self.lookup_message(thread, ts, Some(creator)).await? else {
+                return Ok(());
+            };
+            let ContentBody::DataMessage(original) = original.body else {
+                return Ok(());
+            };
+            let Some(poll) = original.poll_create else {
+                return Ok(());
+            };
+            let vote = if let Some(vote) = &data.poll_vote {
+                if data.poll_terminate.is_some() {
+                    return Ok(());
+                }
+                let Some(mask) = crate::database::polls::ballot(&poll, &vote.option_indexes) else {
+                    return Ok(());
+                };
+                Some((author, vote.vote_count(), mask))
+            } else {
+                None
+            };
+            if self.0.save_ballot(thread, ts, creator, vote).await? {
+                let _ = self.1.send(Change::Message {
+                    thread: thread.clone(),
+                    timestamp: ts,
+                    author: creator,
+                    fresh: false,
+                });
+            }
+            return Ok(());
+        }
+        let body = if let Some(poll) = &data.poll_create {
+            if target.is_some()
+                || !matches!(thread, Thread::Group(_))
+                || !crate::database::polls::valid(poll)
+            {
+                return Ok(());
+            }
+            Some(poll.question().to_owned())
+        } else {
+            text(data)
+        };
+        let Some(body) = body else {
             // A timer or membership change can arrive without a timeline row.
             if timer_update || data.expire_timer.is_some() || data.group_v2.is_some() {
                 let _ = self.1.send(Change::ConversationSettings);
@@ -529,6 +589,7 @@ impl ChatStore {
                 ..Default::default()
             });
         content.body = DataMessage {
+            poll_create: data.poll_create.clone(),
             body: Some(body),
             attachments,
             quote,

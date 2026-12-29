@@ -162,7 +162,8 @@ pub(super) fn next_timestamp() -> u64 {
 pub(super) fn lost_timer(timer: u32, sent: &ContentBody) -> bool {
     matches!(sent, ContentBody::DataMessage(data)
         if timer > 0 && data.expire_timer() == 0
-            && data.reaction.is_none() && data.delete.is_none())
+            && data.reaction.is_none() && data.delete.is_none()
+            && data.poll_vote.is_none() && data.poll_terminate.is_none())
 }
 
 async fn send(
