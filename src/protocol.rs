@@ -48,6 +48,9 @@ pub enum Command {
         passphrase: String,
     },
     Refresh,
+    Info {
+        chat: String,
+    },
     ReceiptPolicy {
         enabled: bool,
     },

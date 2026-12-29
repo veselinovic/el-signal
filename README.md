@@ -82,6 +82,8 @@ Run `M-x el-signal` to start or return to the inbox. The helper uses a private s
 |---|---|---|
 | Inbox | `n`, `p`, `RET` | Move and open a conversation |
 | Inbox | `c`, `g` | Choose a contact or group, refresh the local list |
+| Inbox or chat | `i` in the inbox, `C-c i` in a chat | Show contact or group details |
+| Info | `g`, `q` | Refresh local details, close and return |
 | Chat | `RET`, `C-c C-c` | Insert a newline, send the draft |
 | Chat | `C-c C-b`, `C-c C-p` | Focus the overview, load 50 older messages |
 | Chat | `C-c C-s` | Find up to 100 local matches in this conversation |
@@ -93,6 +95,10 @@ Run `M-x el-signal` to start or return to the inbox. The helper uses a private s
 | Poll | `C-c v`, `C-c x` | Vote or change your vote, end your own poll |
 | Session | `M-x el-signal-disconnect` | Stop the helper and clear the chat buffers |
 | Session | `M-x el-signal-unlink` | Revoke this linked device and archive its encrypted data |
+
+Use `M-x el-signal-info` for the current chat or inbox row. Use `C-u M-x el-signal-info` to choose any synchronized contact or group, including those without recent messages. Looking up details from the inbox leaves messages unread.
+
+The view shows what this device has synchronized. Contact details include the service ID, phone number, profile, verification status and shared groups when available. Group details include the description, permissions, members and their roles and labels, pending invitations and join requests. Both views show the disappearing message timer, unread count and time of the last message. The lookup uses local data only. Private keys and group invite passwords stay out of the view.
 
 For voice notes and audio attachments up to 25 MiB, activate **▶ Play** or **■ Stop** with RET or a click in graphical or terminal Emacs. Activate **1×** beside Play or Stop to choose **0.5×, 1×, 1.5×, 2×, 2.5× or 3×** for that clip. The chat remembers the choice until you close its buffer. Changing speed during playback resumes near the current position without downloading again. While a clip plays or is paused, a progress bar below it shows elapsed and total time. With `ffmpeg` installed, the bar becomes a waveform of the clip's loudness, and the part not yet played is dimmed. Click a point on the bar, or move to it and press RET, to jump there. Total time and seeking need `ffprobe`, which comes with FFmpeg.
 

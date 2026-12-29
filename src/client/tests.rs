@@ -207,6 +207,167 @@ mod jobs_and_inbox {
     use presage::proto::{AttachmentPointer, DataMessage};
 
     #[tokio::test]
+    async fn info_projects_local_records_and_rechecks_visibility() {
+        use presage::{
+            libsignal_service::{
+                Profile,
+                groups_v2::{AccessRequired, Role},
+                prelude::{ProfileKey, Timer, Uuid},
+            },
+            model::{
+                contacts::Contact,
+                groups::{AccessControl, Group, Member, PendingMember, RequestingMember},
+            },
+            proto::{Verified, verified},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::tests::fixture(dir.path()).await;
+        let me = Aci::from(Uuid::from_u128(456));
+        let mut unread =
+            crate::unread::Unread::open(&dir.path().join("device.sqlite"), "fixture", me)
+                .await
+                .unwrap();
+        let msg = crate::tests::sample();
+        let peer = msg.metadata.sender;
+        let direct = Thread::Contact(peer);
+        store.save_message(&direct, msg).await.unwrap();
+        let profile_key = ProfileKey::create([33; 32]);
+        store
+            .save_contact(&Contact {
+                uuid: peer.raw_uuid(),
+                name: "Anna".into(),
+                phone_number: "+41791234567".parse().ok(),
+                verified: Verified {
+                    state: Some(verified::State::Verified.into()),
+                    identity_key: Some(vec![42; 32]),
+                    ..Default::default()
+                },
+                profile_key: vec![33; 32],
+                expire_timer: 3600,
+                expire_timer_version: 4,
+                inbox_position: 1,
+                avatar: None,
+            })
+            .await
+            .unwrap();
+        store
+            .save_profile(
+                peer.raw_uuid(),
+                profile_key,
+                Profile {
+                    about: Some("Hiking".into()),
+                    about_emoji: Some("🌲".into()),
+                    avatar: Some("private/path".into()),
+                    ..Default::default()
+                },
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+        let key = [5; 32];
+        let group = Thread::Group(key);
+        let member = Member {
+            aci: me,
+            role: Role::Administrator,
+            profile_key,
+            joined_at_revision: 1,
+            label: None,
+            label_emoji: None,
+        };
+        store
+            .save_group(
+                key,
+                Group {
+                    title: "Family".into(),
+                    avatar: "private/path".into(),
+                    description: Some("Family chat".into()),
+                    revision: 7,
+                    disappearing_messages_timer: Some(Timer { duration: 60 }),
+                    access_control: Some(AccessControl {
+                        attributes: AccessRequired::Administrator,
+                        members: AccessRequired::Member,
+                        member_label: AccessRequired::Member,
+                        add_from_invite_link: AccessRequired::Unsatisfiable,
+                    }),
+                    members: vec![
+                        member.clone(),
+                        Member {
+                            aci: peer.raw_uuid().into(),
+                            role: Role::Default,
+                            label: Some("Guide".into()),
+                            ..member
+                        },
+                    ],
+                    pending_members: vec![PendingMember {
+                        uuid: Uuid::from_u128(789),
+                        service_id_type: presage::model::ServiceIdType::PhoneNumberIdentity,
+                        role: Role::Default,
+                        added_by_aci: me,
+                        timestamp: 1000,
+                    }],
+                    requesting_members: vec![RequestingMember {
+                        aci: Uuid::from_u128(987).into(),
+                        profile_key,
+                        timestamp: 2000,
+                    }],
+                    invite_link_password: vec![99; 16],
+                },
+            )
+            .await
+            .unwrap();
+        let mut inbox = Inbox {
+            unread: &mut unread,
+            me,
+            store,
+            threads: HashMap::new(),
+            names: HashMap::new(),
+        };
+        inbox.refresh().await.unwrap();
+        let contact = inbox.info(&id(&direct)).await.unwrap();
+        assert_eq!(contact["phone"], "+41791234567");
+        assert_eq!(contact["verification"], "Verified");
+        assert_eq!(contact["about"], "Hiking");
+        assert_eq!(contact["timer"], 3600);
+        assert_eq!(contact["shared_groups"], json!(["Family"]));
+        assert_eq!(inbox.unread.snapshot(&direct).await.unwrap().0, 1);
+        let details = inbox.info(&id(&group)).await.unwrap();
+        assert_eq!(details["members"][0]["person"]["name"], "You");
+        assert_eq!(details["members"][0]["role"], "Administrator");
+        assert_eq!(details["members"][1]["person"]["name"], "Anna");
+        assert_eq!(details["members"][1]["label"], "Guide");
+        assert_eq!(
+            details["invited"][0]["person"]["id"],
+            format!("PNI:{}", Uuid::from_u128(789))
+        );
+        assert_eq!(details["requests"][0]["ts"], 2000);
+        assert_eq!(details["permissions"]["members"], "Member");
+        assert_eq!(details["timer"], 60);
+        for details in [contact, details] {
+            let wire = details.to_string();
+            for secret in [
+                "profile_key",
+                "identity_key",
+                "master_key",
+                "invite_link_password",
+                "private/path",
+            ] {
+                assert!(!wire.contains(secret));
+            }
+        }
+        inbox.store.mark_group_left(key).await.unwrap();
+        assert!(inbox.info(&id(&group)).await.is_err());
+        assert_eq!(
+            inbox.info(&id(&direct)).await.unwrap()["shared_groups"],
+            json!([])
+        );
+        inbox.store.set_blocked(&direct, true).await.unwrap();
+        assert!(inbox.info(&id(&direct)).await.is_err());
+        assert!(inbox.info("unknown").await.is_err());
+        inbox.store.0.close().await.unwrap();
+        unread.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn refresh_drops_stale_chats_and_keeps_active_ones() {
         use presage::libsignal_service::prelude::Uuid;
         let dir = tempfile::tempdir().unwrap();

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 el-signal contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod info;
 mod network;
 
 use network::{network, receive};
@@ -939,6 +940,7 @@ impl Inbox<'_> {
         };
         let result = match command {
             Command::Refresh => self.refresh().await,
+            Command::Info { chat } => self.info(&chat).await,
             Command::Message { chat, target } => {
                 let thread = self.lookup(&chat)?.clone();
                 let (ts, author) = target.parts()?;
