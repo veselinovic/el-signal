@@ -119,12 +119,13 @@ mod jobs_and_inbox {
             vec![(peer, read.clone())]
         );
 
-        let jobs = Jobs::default();
+        let mut jobs = Jobs::default();
+        jobs.retry.scan = None;
         // Dropping the connection is not a delivery failure.
-        jobs.sending.borrow_mut().insert(peer);
+        jobs.retry.in_flight.insert(RetryKey::Peer(peer));
         jobs.receipts_done(&mut unread, peer, read.clone(), Err(OFFLINE))
             .await;
-        assert!(jobs.sending.borrow().is_empty());
+        assert!(jobs.retry.in_flight.is_empty());
         for _ in 1..RECEIPT_ATTEMPTS {
             jobs.receipts_done(&mut unread, peer, read.clone(), Err("failed"))
                 .await;
@@ -147,8 +148,8 @@ mod jobs_and_inbox {
             .unwrap();
         // A second read arrived while the first batch was in flight.
         // The scheduler already checked the queue and skipped this peer.
-        jobs.due.set(None);
-        jobs.sending.borrow_mut().insert(peer);
+        jobs.retry.scan = None;
+        jobs.retry.in_flight.insert(RetryKey::Peer(peer));
         jobs.receipts_done(&mut unread, peer, vec![7], Ok(Value::Null))
             .await;
         assert!(jobs.receipts_due());
@@ -156,6 +157,47 @@ mod jobs_and_inbox {
             unread.pending_receipts().await.unwrap(),
             vec![(peer, vec![8])]
         );
+        unread.close().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unrelated_success_preserves_failed_peers_backoff() {
+        use presage::{libsignal_service::prelude::Uuid, store::Store};
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::tests::fixture(dir.path()).await;
+        let me = Aci::from(Uuid::from_u128(456));
+        let mut unread =
+            crate::unread::Unread::open(&dir.path().join("device.sqlite"), "fixture", me)
+                .await
+                .unwrap();
+        let a = ServiceId::Aci(Aci::from(Uuid::from_u128(12)));
+        let b = ServiceId::Aci(Aci::from(Uuid::from_u128(13)));
+        sqlx::query("INSERT INTO el_signal_receipt(peer,ts) VALUES(?,7),(?,8)")
+            .bind(a.service_id_string())
+            .bind(b.service_id_string())
+            .execute(unread.connection())
+            .await
+            .unwrap();
+        let mut jobs = Jobs::default();
+        jobs.retry
+            .in_flight
+            .extend([RetryKey::Peer(a), RetryKey::Peer(b)]);
+        jobs.retry.scan = None;
+        jobs.receipts_done(&mut unread, a, vec![7], Err("failed"))
+            .await;
+        assert!(!jobs.receipts_due());
+        jobs.receipts_done(&mut unread, b, vec![8], Ok(Value::Null))
+            .await;
+        assert_eq!(unread.pending_receipts().await.unwrap(), vec![(a, vec![7])]);
+        assert!(jobs.retry.in_flight.is_empty());
+        let now = tokio::time::Instant::now();
+        jobs.retry.scan = None;
+        assert!(!jobs.retry.ready(RetryKey::Peer(a), now));
+        assert!(jobs.retry.scan.is_some_and(|at| at > now));
+        assert!(jobs.retry.ready(RetryKey::Peer(b), now));
+        let c = ServiceId::Aci(Aci::from(Uuid::from_u128(14)));
+        assert!(jobs.retry.ready(RetryKey::Peer(c), now));
         unread.close().await.unwrap();
         store.close().await.unwrap();
     }
@@ -187,7 +229,12 @@ mod jobs_and_inbox {
         jobs.receipt_policy(&mut unread, true).await.unwrap();
         assert_eq!(unread.pending_receipts().await.unwrap().len(), 1);
         let queued = jobs.receipts_enabled.clone();
+        let peer = RetryKey::Peer(crate::tests::sample().metadata.sender);
+        jobs.retry.failed(peer, Instant::now());
+        jobs.retry.failed(RetryKey::ReadSync, Instant::now());
         jobs.receipt_policy(&mut unread, false).await.unwrap();
+        assert!(jobs.retry.deadline(peer).is_none());
+        assert!(jobs.retry.deadline(RetryKey::ReadSync).is_some());
         jobs.receipt_policy(&mut unread, true).await.unwrap();
         assert!(!queued.get());
         assert!(unread.pending_receipts().await.unwrap().is_empty());
@@ -1353,17 +1400,17 @@ mod expiry_client_tests {
         unread.read_with(&thread, i64::MAX, false).await.unwrap();
         let reads = unread.pending_reads().await.unwrap();
         assert_eq!(reads.len(), 1);
-        let jobs = Jobs::default();
+        let mut jobs = Jobs::default();
         for _ in 0..=RECEIPT_ATTEMPTS {
             jobs.reads_done(&mut unread, reads.clone(), Err(OFFLINE))
                 .await;
         }
         assert_eq!(unread.pending_reads().await.unwrap(), reads);
-        jobs.due.set(None);
+        jobs.retry.scan = None;
         jobs.reads_done(&mut unread, reads.clone(), Err("failed"))
             .await;
         assert_eq!(unread.pending_reads().await.unwrap(), reads);
-        assert!(jobs.due.get().is_some() && !jobs.receipts_due());
+        assert!(jobs.retry.scan.is_some() && !jobs.receipts_due());
         jobs.reads_done(&mut unread, reads, Ok(Value::Null)).await;
         assert!(unread.pending_reads().await.unwrap().is_empty());
         store.close().await.unwrap();
@@ -1484,4 +1531,60 @@ async fn poll_history_tracks_latest_ballot_and_creator_close() {
     }
     inbox.store.0.close().await.unwrap();
     unread.close().await.unwrap();
+}
+
+#[test]
+fn retry_deadlines_are_independent() {
+    use tokio::time::Instant;
+    let mut retry = RetrySchedule::default();
+    let peer = RetryKey::Peer(crate::tests::sample().metadata.sender);
+    let sync = RetryKey::ReadSync;
+    let now = Instant::now();
+    for (failed, other) in [(peer, sync), (sync, peer)] {
+        retry.failed(failed, now);
+        retry.clear(other);
+        assert!(retry.ready(other, now));
+        assert!(!retry.ready(failed, now + Duration::from_secs(4)));
+        let mut at = now + Duration::from_secs(5);
+        assert!(retry.ready(failed, at));
+        for seconds in [10, 20, 40, 80, 160, 320, 600, 600] {
+            retry.failed(failed, at);
+            at += Duration::from_secs(seconds);
+            assert_eq!(retry.deadline(failed), Some(at));
+        }
+        retry.clear(failed);
+    }
+}
+
+#[test]
+fn retry_wakeup_skips_inactive_work() {
+    let now = tokio::time::Instant::now();
+    let mut retry = RetrySchedule::default();
+    let peer = RetryKey::Peer(crate::tests::sample().metadata.sender);
+    retry.failed(peer, now);
+    retry.failed(RetryKey::ReadSync, now + Duration::from_secs(1));
+    retry.retain_peers(&[]);
+    retry.scan = None;
+    assert_eq!(retry.deadline(peer), None);
+    assert!(!retry.ready(RetryKey::ReadSync, now));
+    assert_eq!(retry.scan, Some(now + Duration::from_secs(6)));
+    retry.in_flight.insert(RetryKey::ReadSync);
+    retry.scan = None;
+    assert!(!retry.ready(RetryKey::ReadSync, now));
+    assert_eq!(retry.scan, None);
+    retry.rescan_later(now);
+    assert_eq!(retry.scan, Some(now + Duration::from_secs(5)));
+}
+
+#[test]
+fn full_queue_reschedules_without_a_delivery_failure() {
+    let mut jobs = Jobs::default();
+    for _ in 0..28 {
+        jobs.queue(Reply::Request(None), JobKind::Send, std::future::pending())
+            .unwrap();
+    }
+    jobs.retry.scan = None;
+    assert!(!jobs.can_send_batch());
+    assert!(jobs.retry.scan.is_some_and(|at| at > Instant::now()));
+    assert!(jobs.retry.deadline(RetryKey::ReadSync).is_none());
 }

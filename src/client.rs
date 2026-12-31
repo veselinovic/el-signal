@@ -4,8 +4,11 @@
 mod groups;
 mod info;
 mod network;
+mod retry;
 
 use network::{network, receive};
+use retry::{RetryKey, RetrySchedule};
+use tokio::time::Instant;
 
 use crate::{
     Command, Input, Result, emit,
@@ -654,13 +657,7 @@ struct Jobs {
     searches: Arc<Semaphore>,
     // No persisted receipts go out before the frontend confirms its opt-in.
     receipts_enabled: std::rc::Rc<std::cell::Cell<bool>>,
-    // Read receipts live in the database until sent. `due` says when to
-    // look at that queue again; `sending` holds the peers in flight.
-    due: std::cell::Cell<Option<tokio::time::Instant>>,
-    backoff: std::cell::Cell<u32>,
-    sending: std::cell::RefCell<std::collections::HashSet<ServiceId>>,
-    // Read syncs share the schedule and go out one batch at a time.
-    syncing: std::cell::Cell<bool>,
+    retry: RetrySchedule,
 }
 
 impl Default for Jobs {
@@ -671,12 +668,8 @@ impl Default for Jobs {
             outstanding_sends: Default::default(),
             transfers: Arc::new(Semaphore::new(3)),
             searches: Arc::new(Semaphore::new(1)),
-            // Receipts left over from an earlier session are due at once.
             receipts_enabled: Default::default(),
-            due: std::cell::Cell::new(Some(tokio::time::Instant::now())),
-            backoff: Default::default(),
-            sending: Default::default(),
-            syncing: Default::default(),
+            retry: RetrySchedule::default(),
         }
     }
 }
@@ -699,54 +692,52 @@ impl Jobs {
             // must not revive them, even if the semaphore is still occupied.
             self.receipts_enabled.set(false);
             self.receipts_enabled = Default::default();
+            self.retry.retain_peers(&[]);
             unread.discard_receipts().await?;
         }
         Ok(())
     }
 
-    fn receipts_now(&self) {
-        self.due.set(Some(tokio::time::Instant::now()));
-    }
-
-    // Retry after a failure with exponential backoff, 5 s up to 10 min.
-    fn receipts_later(&self) {
-        let step = self.backoff.get().min(7);
-        self.backoff.set(step + 1);
-        let delay = Duration::from_secs(5 << step).min(Duration::from_secs(600));
-        let at = tokio::time::Instant::now() + delay;
-        if self.due.get().is_none_or(|due| due < at) {
-            self.due.set(Some(at));
-        }
+    fn receipts_now(&mut self) {
+        self.retry.scan = Some(Instant::now());
     }
 
     fn receipts_due(&self) -> bool {
-        self.due
-            .get()
-            .is_some_and(|at| at <= tokio::time::Instant::now())
+        self.retry.scan.is_some_and(|at| at <= Instant::now())
+    }
+
+    // Reserve four slots for user sends.
+    fn can_send_batch(&mut self) -> bool {
+        if self.pending.len() >= 28 {
+            self.retry.rescan_later(Instant::now());
+            return false;
+        }
+        true
     }
 
     // Queue persisted receipts for every peer not already in flight.
     // Anything that does not fit is picked up on the next pass.
     async fn flush_receipts(
-        &self,
+        &mut self,
         unread: &mut crate::unread::Unread,
         manager: &Device,
         online: &tokio::sync::watch::Receiver<bool>,
     ) {
-        self.due.set(None);
         if !self.receipts_enabled.get() {
             return;
         }
         let pending = match unread.pending_receipts().await {
             Ok(pending) => pending,
-            Err(_) => return self.receipts_later(),
+            Err(_) => return self.retry.rescan_later(Instant::now()),
         };
+        self.retry.retain_peers(&pending);
         for (peer, mut timestamps) in pending {
-            if self.sending.borrow().contains(&peer) {
+            let key = RetryKey::Peer(peer);
+            if !self.retry.ready(key, Instant::now()) {
                 continue;
             }
-            if self.pending.len() >= 28 {
-                return self.receipts_later();
+            if !self.can_send_batch() {
+                return;
             }
             let mut device = manager.clone();
             let online = online.clone();
@@ -771,30 +762,31 @@ impl Jobs {
                 .queue(Reply::Receipts(peer, timestamps), JobKind::Send, job)
                 .is_ok()
             {
-                self.sending.borrow_mut().insert(peer);
+                self.retry.in_flight.insert(key);
             } else {
-                return self.receipts_later();
+                return self.retry.rescan_later(Instant::now());
             }
         }
     }
 
     // Start the countdown of timed messages read here on our other devices.
     async fn flush_reads(
-        &self,
+        &mut self,
         unread: &mut crate::unread::Unread,
         manager: &Device,
         online: &tokio::sync::watch::Receiver<bool>,
     ) {
-        if self.syncing.get() {
+        let key = RetryKey::ReadSync;
+        if !self.retry.ready(key, Instant::now()) {
             return;
         }
         let reads = match unread.pending_reads().await {
-            Ok(reads) if reads.is_empty() => return,
+            Ok(reads) if reads.is_empty() => return self.retry.clear(key),
             Ok(reads) => reads.into_iter().take(100).collect::<Vec<_>>(),
-            Err(_) => return self.receipts_later(),
+            Err(_) => return self.retry.rescan_later(Instant::now()),
         };
-        if self.pending.len() >= 28 {
-            return self.receipts_later();
+        if !self.can_send_batch() {
+            return;
         }
         let mut device = manager.clone();
         let online = online.clone();
@@ -809,62 +801,52 @@ impl Jobs {
             network(&mut device, &me, command).await
         };
         if self.queue(Reply::Reads(reads), JobKind::Send, job).is_ok() {
-            self.syncing.set(true);
+            self.retry.in_flight.insert(key);
         } else {
-            self.receipts_later();
+            self.retry.rescan_later(Instant::now());
         }
     }
 
     async fn reads_done(
-        &self,
+        &mut self,
         unread: &mut crate::unread::Unread,
         reads: Vec<(Aci, u64)>,
         result: Result<Value>,
     ) {
-        self.syncing.set(false);
+        let key = RetryKey::ReadSync;
+        self.retry.in_flight.remove(&key);
         let stored = match result {
-            Ok(_) => {
-                self.backoff.set(0);
-                // More may have been read in the meantime.
-                self.receipts_now();
-                unread.clear_reads(&reads).await
-            }
-            Err(OFFLINE) => Ok(()),
-            Err(_) => {
-                self.receipts_later();
-                unread.fail_reads(&reads).await
-            }
+            Ok(_) => unread.clear_reads(&reads).await,
+            Err(OFFLINE) => return,
+            Err(_) => unread.fail_reads(&reads).await,
         };
-        if stored.is_err() {
-            self.receipts_later();
-        }
+        self.batch_done(key, result.is_ok() && stored.is_ok());
     }
 
     async fn receipts_done(
-        &self,
+        &mut self,
         unread: &mut crate::unread::Unread,
         peer: ServiceId,
         timestamps: Vec<u64>,
         result: Result<Value>,
     ) {
-        self.sending.borrow_mut().remove(&peer);
+        let key = RetryKey::Peer(peer);
+        self.retry.in_flight.remove(&key);
         let stored = match result {
-            Ok(_) => {
-                self.backoff.set(0);
-                // A read for this peer may have arrived during the send.
-                // The previous flush skipped peers with a batch in flight.
-                self.receipts_now();
-                unread.clear_receipts(peer, &timestamps).await
-            }
-            // Going offline is not the peer's fault; retry on reconnect.
-            Err(OFFLINE) => Ok(()),
-            Err(_) => {
-                self.receipts_later();
-                unread.fail_receipts(peer, &timestamps).await
-            }
+            Ok(_) => unread.clear_receipts(peer, &timestamps).await,
+            Err(OFFLINE) => return,
+            Err(_) => unread.fail_receipts(peer, &timestamps).await,
         };
-        if stored.is_err() {
-            self.receipts_later();
+        self.batch_done(key, result.is_ok() && stored.is_ok());
+    }
+
+    fn batch_done(&mut self, key: RetryKey, cleared: bool) {
+        if cleared {
+            self.retry.clear(key);
+            // More work may have arrived while this batch was in flight.
+            self.receipts_now();
+        } else {
+            self.retry.failed(key, Instant::now());
         }
     }
 
@@ -1050,6 +1032,7 @@ pub async fn serve(
         emit(inbox.refresh_event().await);
         loop {
             if *online.borrow() && jobs.receipts_due() {
+                jobs.retry.scan = None;
                 jobs.flush_receipts(inbox.unread, &manager, &online).await;
                 jobs.flush_reads(inbox.unread, &manager, &online).await;
             }
@@ -1065,7 +1048,7 @@ pub async fn serve(
                     Some(Duration::from_secs(30))
                 }
             };
-            let due = jobs.due.get();
+            let due = jobs.retry.scan;
             tokio::select! {
                 Ok(()) = online.changed() => {
                     if *online.borrow() {
