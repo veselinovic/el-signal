@@ -27,3 +27,6 @@ rustc-ice-*.txt
 *.elc
 *.sqlite*
 .DS_Store
+
+# Local documentation and plans
+/docs/
