@@ -121,6 +121,16 @@ impl ContentsStore for ChatStore {
         self.0.group(key).await
     }
 
+    async fn save_group(
+        &self,
+        key: GroupMasterKeyBytes,
+        group: impl Into<Group>,
+    ) -> Result<(), Error> {
+        self.save_group_if_current(key, group.into())
+            .await
+            .map(|_| ())
+    }
+
     async fn update_expire_timer(
         &mut self,
         thread: &Thread,
@@ -242,7 +252,6 @@ impl ContentsStore for ChatStore {
         contacts(&self) -> Self::ContactsIter;
         contact_by_id(&self, id: &ServiceId) -> Option<Contact>;
         clear_groups(&mut self) -> ();
-        save_group(&self, key: GroupMasterKeyBytes, group: impl Into<Group>) -> ();
         groups(&self) -> Self::GroupsIter;
 
         mark_group_left(&self, key: GroupMasterKeyBytes) -> ();
@@ -401,6 +410,26 @@ pub async fn track_save<F: Future>(receive: F) -> (F::Output, SavedEnvelope) {
 }
 
 impl ChatStore {
+    // The receive loop and group editor can fetch different revisions in
+    // parallel. A slow response must never restore an older recipient list.
+    pub async fn save_group_if_current(
+        &self,
+        key: GroupMasterKeyBytes,
+        group: Group,
+    ) -> Result<bool, Error> {
+        let _guard = self.0.group_writes.lock().await;
+        if self
+            .0
+            .group(key)
+            .await?
+            .is_some_and(|old| old.revision > group.revision)
+        {
+            return Ok(false);
+        }
+        self.0.save_group(key, group).await?;
+        Ok(true)
+    }
+
     // Legacy timestamp-only requests are safe only for an unambiguous row.
     pub async fn lookup_message(
         &self,

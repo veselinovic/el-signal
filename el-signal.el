@@ -589,6 +589,14 @@ Clear the composer if it still holds the unchanged text of an edit."
   (let ((key (alist-get 'chat chat))
         (count (alist-get 'unread chat)))
     (puthash key chat el-signal--chats)
+    (when-let* (((string-prefix-p "group-" key))
+                (buf (gethash key el-signal--buffers))
+                ((buffer-live-p buf)))
+      (with-current-buffer buf
+        (let ((name (el-signal--chat-name key)))
+          (unless (equal el-signal--title (concat name " · Signal"))
+            (setq el-signal--title (concat name " · Signal"))
+            (rename-buffer (format "*Signal · %s*" name) t)))))
     (when count
       (if (> count 0)
           (puthash key count el-signal--unread)
@@ -640,6 +648,7 @@ The helper stops sending changes for hidden chats, including expirations."
   "<mouse-1>" #'el-signal--click-chat
   "RET" #'el-signal-open-chat
   "c" #'el-signal-new-chat
+  "C" #'el-signal-create-group
   "i" #'el-signal-info
   "g" #'el-signal-refresh
   "n" #'next-line
@@ -667,7 +676,7 @@ The helper stops sending changes for hidden chats, including expirations."
   (setq tabulated-list-format [("New" 5 nil) ("Conversation" 26 nil)
                                ("Time" 13 nil) ("Last message" 0 nil)]
         tabulated-list-padding 1)
-  (setq-local mode-line-process '("  " el-signal--status "   c New chat   RET Open   i Info"))
+  (setq-local mode-line-process '("  " el-signal--status "   c New chat   C New group   RET Open   i Info"))
   (tabulated-list-init-header))
 
 (defun el-signal--chat-window (overview)
@@ -1201,6 +1210,7 @@ emoji are accepted as well."
 
 (defvar-keymap el-signal-info-mode-map
   :parent special-mode-map
+  "e" #'el-signal-edit-group
   "g" #'el-signal-info
   "q" (lambda () (interactive) (quit-window t)))
 
@@ -1220,6 +1230,144 @@ emoji are accepted as well."
   (let ((name (alist-get 'name person)) (id (alist-get 'id person)))
     (if (equal name id) id (format "%s  [%s]" name id))))
 
+(defvar-local el-signal--group-info nil)
+
+(defun el-signal--group-title (&optional current)
+  (let ((title (string-trim (read-string "Group name: " current t))))
+    (when (or (string-empty-p title) (> (length title) 32)
+              (string-match-p "[[:cntrl:]]" title))
+      (user-error "Enter a single-line name of 1–32 characters"))
+    title))
+
+(defun el-signal--group-description (&optional current)
+  (let ((text (read-string "Description (optional): " current t)))
+    (when (> (length text) 480) (user-error "Description exceeds 480 characters"))
+    text))
+
+(defun el-signal--group-image ()
+  (let ((file-name-history nil)
+        (use-dialog-box nil))
+    (let ((path (expand-file-name (read-file-name "Group image: " nil nil t))))
+      (when (or (file-remote-p path) (not (file-regular-p path)) (not (file-readable-p path)))
+        (user-error "Choose a readable local image"))
+      path)))
+
+(defun el-signal--group-contacts (&optional info)
+  (let ((excluded (mapcar (lambda (m) (alist-get 'id (alist-get 'person m)))
+                          (append (alist-get 'members info) (alist-get 'invited info)
+                                  (alist-get 'requests info))))
+        choices)
+    (maphash (lambda (id chat)
+               (unless (or (string-prefix-p "group-" id) (alist-get 'self chat)
+                           (member id excluded))
+                 (push (cons (format "%s  [%s]" (el-signal--chat-name id) id) id) choices)))
+             el-signal--chats)
+    choices))
+
+(defun el-signal--group-result (result)
+  (message "Signal: group saved%s%s"
+           (if (> (alist-get 'pending result 0) 0)
+               (format " · %d pending invitation(s)" (alist-get 'pending result)) "")
+           (if (alist-get 'notified result) ""
+             " · Some notifications may have failed. Check your phone")))
+
+(defun el-signal-create-group ()
+  "Create a Signal group with selected contacts and an optional image."
+  (interactive)
+  (unless (equal el-signal--status "Connected") (user-error "Connect to Signal first"))
+  (let ((title (el-signal--group-title))
+        (choices (el-signal--group-contacts))
+        (origin (current-buffer))
+        (process el-signal--process)
+        selected)
+    (while choices
+      (let* ((label (completing-read "Add member: " (cons '("Done") choices) nil t nil t "Done"))
+             (pair (assoc label choices)))
+        (if pair
+            (progn (push pair selected) (setq choices (delq pair choices)))
+          (setq choices nil))))
+    (let ((description (el-signal--group-description))
+          (avatar (when (y-or-n-p "Set a group image? ") (el-signal--group-image))))
+      (when (and (yes-or-no-p
+                  (format "Create “%s” with %s? " (el-signal--label title)
+                          (if selected (mapconcat #'car selected ", ") "only yourself")))
+                 (eq process el-signal--process))
+        (el-signal--request
+         "create_group" `((title . ,title) (description . ,description)
+                          (members . ,(vconcat (mapcar #'cdr selected)))
+                          ,@(when avatar `((avatar . ,avatar))))
+         (lambda (result err)
+           (unless err
+             (let ((key (alist-get 'chat result)))
+               (when (and (eq origin (window-buffer (selected-window)))
+                          (gethash key el-signal--chats))
+                 (with-current-buffer origin (el-signal-open-chat key))))
+             (el-signal--group-result result))))
+        (message "Creating Signal group…")))))
+
+(defun el-signal--group-actions (info)
+  (let* ((me (alist-get 'me info))
+         (members (alist-get 'members info))
+         (mine (cl-find me members :test #'equal
+                        :key (lambda (m) (alist-get 'id (alist-get 'person m)))))
+         (admin (equal (alist-get 'role mine) "Administrator"))
+         (permissions (alist-get 'permissions info)))
+    (append
+     (when (or admin (member (alist-get 'attributes permissions) '("Member" "Any")))
+       '(("Rename group" . "title") ("Edit description" . "description")
+         ("Set image" . "avatar") ("Remove image" . "clear_avatar")))
+     (when (or admin (member (alist-get 'members permissions) '("Member" "Any")))
+       '(("Add member" . "add")))
+     (when admin
+       '(("Remove member" . "remove") ("Make admin" . "promote")
+         ("Remove admin role" . "demote") ("Revoke invitation" . "revoke"))))))
+
+(defun el-signal--group-targets (info kind)
+  (if (equal kind "add") (el-signal--group-contacts info)
+    (cl-loop for m in (alist-get (if (equal kind "revoke") 'invited 'members) info)
+             for person = (alist-get 'person m)
+             for id = (alist-get 'id person)
+             for admin = (equal (alist-get 'role m) "Administrator")
+             unless (or (equal id (alist-get 'me info))
+                        (and admin (equal kind "promote"))
+                        (and (not admin) (equal kind "demote")))
+             collect (cons (el-signal--label (el-signal--info-person person)) id))))
+
+(defun el-signal-edit-group ()
+  "Choose a change to the group shown in Signal Info."
+  (interactive)
+  (unless (equal el-signal--status "Connected") (user-error "Connect to Signal first"))
+  (unless el-signal--group-info (user-error "Open group info with i or C-c i first"))
+  (let* ((info el-signal--group-info)
+         (key el-signal--chat)
+         (buf (current-buffer))
+         (choices (or (el-signal--group-actions info) (user-error "Only admins can edit this group")))
+         (label (completing-read "Group change: " choices nil t nil t))
+         (kind (or (cdr (assoc label choices)) (user-error "Choose a change")))
+         (target nil)
+         (fields
+          (pcase kind
+            ("title" `((title . ,(el-signal--group-title (alist-get 'name info)))))
+            ("description" `((description . ,(el-signal--group-description (alist-get 'description info)))))
+            ("avatar" `((path . ,(el-signal--group-image))))
+            ("clear_avatar" nil)
+            (_ (let ((people (or (el-signal--group-targets info kind)
+                                 (user-error "No eligible contacts"))))
+                 (setq target (completing-read "Choose person: " people nil t nil t))
+                 `((member . ,(or (cdr (assoc target people)) (user-error "Choose a person")))))))))
+    (when (and (yes-or-no-p (format "%s%s · %s? " label (if target (concat " " target) "")
+                                    (el-signal--label (alist-get 'name info))))
+               (eq info el-signal--group-info))
+      (el-signal--request
+       "update_group" `((chat . ,key) (revision . ,(alist-get 'revision info))
+                        (change . ((kind . ,kind) ,@fields)))
+       (lambda (result err)
+         (when (and (buffer-live-p buf) (equal key (buffer-local-value 'el-signal--chat buf))
+                    (gethash key el-signal--chats) (process-live-p el-signal--process))
+           (with-current-buffer buf (el-signal-info key)))
+         (unless err (el-signal--group-result result))))
+      (message "Updating Signal group…"))))
+
 (defun el-signal--info-members (title members)
   (insert (propertize (format "\n%s (%d)\n" title (length members)) 'face 'el-signal-title))
   (dolist (member members)
@@ -1236,6 +1384,7 @@ emoji are accepted as well."
       (el-signal--info-field "  Date" (el-signal--time ts t)))))
 
 (defun el-signal--info-group (info)
+  (el-signal--info-field "Group image" (if (alist-get 'has_image info) "Set" "None"))
   (el-signal--info-field "Description" (alist-get 'description info))
   (el-signal--info-field "Revision" (alist-get 'revision info))
   (when-let* ((permissions (alist-get 'permissions info)))
@@ -1291,7 +1440,13 @@ emoji are accepted as well."
                            (cond ((null timer) "Unknown")
                                  ((zerop timer) "Off")
                                  (t (format-seconds "%dd %hh %mm %ss%z" timer))))
-    (if group (el-signal--info-group info) (el-signal--info-contact info))))
+    (if group
+        (progn
+          (setq el-signal--group-info info)
+          (when (el-signal--group-actions info)
+            (insert (propertize "Press e to edit this group.\n" 'face 'el-signal-muted)))
+          (el-signal--info-group info))
+      (el-signal--info-contact info))))
 
 (defun el-signal-info (&optional key)
   "Show local details for the current contact or group, or for KEY.
@@ -1306,7 +1461,7 @@ With a prefix argument, choose from all synchronized conversations."
       (with-current-buffer el-signal--info-buffer (el-signal-info-mode)))
     (let ((buf el-signal--info-buffer))
       (with-current-buffer buf
-        (setq el-signal--chat key)
+        (setq el-signal--chat key el-signal--group-info nil)
         (let ((inhibit-read-only t))
           (erase-buffer)
           (insert "Loading Signal info…")))

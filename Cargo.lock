@@ -2618,7 +2618,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 [[package]]
 name = "presage"
 version = "0.8.0-dev"
-source = "git+https://github.com/veselinovic/presage?rev=03d5ae44761bcd7a55e68f219514d5e471d7ccf8#03d5ae44761bcd7a55e68f219514d5e471d7ccf8"
+source = "git+https://github.com/veselinovic/presage?branch=el-signal#4c3ff4e5ea8a3301bf160a167cf338ef8b977b04"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2645,7 +2645,7 @@ dependencies = [
 [[package]]
 name = "presage-store-sqlite"
 version = "0.8.0-dev"
-source = "git+https://github.com/veselinovic/presage?rev=03d5ae44761bcd7a55e68f219514d5e471d7ccf8#03d5ae44761bcd7a55e68f219514d5e471d7ccf8"
+source = "git+https://github.com/veselinovic/presage?branch=el-signal#4c3ff4e5ea8a3301bf160a167cf338ef8b977b04"
 dependencies = [
  "async-trait",
  "bytes",

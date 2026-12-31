@@ -315,6 +315,13 @@ mod jobs_and_inbox {
             )
             .await
             .unwrap();
+        // A late group fetch must not undo a newer group edit.
+        let mut stale = store.group(key).await.unwrap().unwrap();
+        stale.revision -= 1;
+        stale.title = "Previous title".into();
+        stale.members.clear();
+        store.save_group(key, stale).await.unwrap();
+        assert_eq!(store.group(key).await.unwrap().unwrap().title, "Family");
         let mut inbox = Inbox {
             unread: &mut unread,
             me,
@@ -330,6 +337,28 @@ mod jobs_and_inbox {
         assert_eq!(contact["timer"], 3600);
         assert_eq!(contact["shared_groups"], json!(["Family"]));
         assert_eq!(inbox.unread.snapshot(&direct).await.unwrap().0, 1);
+        let create = |members: Vec<String>| Command::CreateGroup {
+            title: "Family".into(),
+            description: None,
+            avatar: None,
+            members,
+        };
+        assert!(inbox.group_plan(create(vec![id(&direct)])).is_ok());
+        for invalid in [
+            vec![id(&direct), id(&direct)],
+            vec![id(&group)],
+            vec![me.service_id_string()],
+            vec!["unknown".into()],
+        ] {
+            assert!(inbox.group_plan(create(invalid)).is_err());
+        }
+        let update = |chat| Command::UpdateGroup {
+            chat,
+            revision: 0,
+            change: crate::protocol::GroupEdit::ClearAvatar,
+        };
+        assert!(inbox.group_plan(update(id(&direct))).is_err());
+        assert!(inbox.group_plan(update(id(&group))).is_ok());
         let details = inbox.info(&id(&group)).await.unwrap();
         assert_eq!(details["members"][0]["person"]["name"], "You");
         assert_eq!(details["members"][0]["role"], "Administrator");

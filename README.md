@@ -82,6 +82,8 @@ Run `M-x el-signal` to start or return to the inbox. The helper uses a private s
 |---|---|---|
 | Inbox | `n`, `p`, `RET` | Move and open a conversation |
 | Inbox | `c`, `g` | Choose a contact or group, refresh the local list |
+| Inbox | `C` | Create a group |
+| Group info | `e` | Edit group details, image or membership |
 | Inbox or chat | `i` in the inbox, `C-c i` in a chat | Show contact or group details |
 | Info | `g`, `q` | Refresh local details, close and return |
 | Chat | `RET`, `C-c C-c` | Insert a newline, send the draft |
@@ -99,6 +101,12 @@ Run `M-x el-signal` to start or return to the inbox. The helper uses a private s
 Use `M-x el-signal-info` for the current chat or inbox row. Use `C-u M-x el-signal-info` to choose any synchronized contact or group, including those without recent messages. Looking up details from the inbox leaves messages unread.
 
 The view shows what this device has synchronized. Contact details include the service ID, phone number, profile, verification status and shared groups when available. Group details include the description, permissions, members and their roles and labels, pending invitations and join requests. Both views show the disappearing message timer, unread count and time of the last message. The lookup uses local data only. Private keys and group invite passwords stay out of the view.
+
+**Create a group.** While connected, press `C` in the inbox or run `M-x el-signal-create-group`. Enter a name, select contacts one at a time and choose **Done**. You can add a description and image before confirming. You become the admin. Members can edit details and add people. Invite links start disabled. Contacts without an available profile credential receive a pending invitation. Use `c` to reopen a group before it has any messages.
+
+**Edit a group.** Press `i` on its inbox row or `C-c i` in the chat, then `e` in Group Info. Choose a change and confirm. Group permissions control who can rename the group, edit or clear its description, set or remove its image and add members. Admins can also remove members, change other members’ admin roles and revoke pending invitations. If the group changed on another device, review the refreshed details before trying again.
+
+Names allow up to 32 characters and descriptions up to 480. Choose a local JPEG, PNG, GIF or WebP up to 25 MiB. The helper crops the center to a square and uploads an encrypted still JPEG up to 512 × 512 pixels. If a request times out or notifications fail, check the group on your phone before retrying.
 
 For voice notes and audio attachments up to 25 MiB, activate **▶ Play** or **■ Stop** with RET or a click in graphical or terminal Emacs. Activate **1×** beside Play or Stop to choose **0.5×, 1×, 1.5×, 2×, 2.5× or 3×** for that clip. The chat remembers the choice until you close its buffer. Changing speed during playback resumes near the current position without downloading again. While a clip plays or is paused, a progress bar below it shows elapsed and total time. With `ffmpeg` installed, the bar becomes a waveform of the clip's loudness, and the part not yet played is dimmed. Click a point on the bar, or move to it and press RET, to jump there. Total time and seeking need `ffprobe`, which comes with FFmpeg.
 
@@ -125,7 +133,7 @@ A successful send means the helper completed the send operation. Delivery to eve
 - Disappearing messages are stored in the encrypted database until their time is up, then removed from the database, the inbox and open chats. Your own messages count down from sending, others from when you first read them on any linked device. Reading a timed message in Emacs therefore tells your other devices, which also mark it as read. This synchronization is separate from optional read receipts to the sender. For out-of-order delivery, the helper keeps up to 4,096 unmatched read records, pruned after seven days at startup and when new unmatched reads arrive. Each message header shows the time left, and the mode line shows the chat's timer. Change the timer on your phone.
 - Messages cannot be removed while the helper is not running. Those that ran out in the meantime are deleted at the next unlock, before anything is shown. Saved attachments, copied text and drafts you have changed are not removed. A deletion record keeps the conversation identifier, timestamp and author to prevent a late copy from restoring the message.
 - A new link may lack timer information until a message or timer update arrives. Confirm the conversation settings on your phone before sending. View-once messages are excluded from history. Previews are cached in memory in the chat buffer and released when the message changes or the buffer is killed. Saving an attachment explicitly creates a plaintext file. Choose a new path. Attachments are limited to 25 MiB per file and inline previews to 8 MiB. The helper bounds these downloads during transfer, allowing for Signal padding and encryption overhead. Automatic long-text downloads have a 1 MiB limit and a 15-second timeout. When one fails, the helper warns you and keeps the inline excerpt and attachment. Check the full message on the phone. The helper caps avatar downloads at 10 MiB. Saved files are never launched automatically.
-- The chat picker includes synced contacts, direct conversations with local history and current groups. The client relies on synchronized membership and blocks sending if a newer group revision is observed but cannot be loaded. Calls, stories, group management and phone history import are unavailable.
+- The chat picker includes synced contacts, direct conversations with local history and current groups. The client relies on synchronized membership and blocks sending if a newer group revision is observed but cannot be loaded. Calls, stories, group invite link management, join request moderation and phone history import are unavailable.
 - Presage checks for changed identity keys during messaging, but account storage sync can replace keys. Verify safety numbers on your phone before sensitive conversations. If decryption or delivery fails, check connectivity, linked devices and safety numbers in the official app. If authorization is lost, revoke the old device on the phone, disconnect Emacs and move the whole device directory to a secure backup before linking again. Unlinking from Emacs keeps an encrypted archive under `unlinked-*`. Revocation does not erase prior local copies.
 
 ## Verification
@@ -137,6 +145,7 @@ For live acceptance, link a test account and restart Emacs to verify that the se
 - Send a long message, open an image, play a voice note and save an attachment.
 - Change a conversation timer on the phone without sending a message. Check the mode line, timed messages in both directions, reads on each device and expiry while Emacs is closed or the computer is asleep.
 - With receipts enabled, read while offline and reconnect. Repeat with receipts disabled before reconnecting and check that the contact receives no queued read receipt.
+- Create a test group with a consenting contact and an image. Verify the invitation on the phone, rename the group, change and clear its image and description, and check that a second device sees the changes. Test role changes and member removal.
 - Leave a test group from the phone and verify that the old chat is hidden and sending is blocked.
 - Unlink explicitly and confirm that the device disappears from the phone.
 

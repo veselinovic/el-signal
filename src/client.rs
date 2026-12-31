@@ -1,6 +1,7 @@
 // Copyright (C) 2026 el-signal contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod groups;
 mod info;
 mod network;
 
@@ -455,7 +456,7 @@ impl Inbox<'_> {
             let last = latest.get(thread)?.map(|(ts, sender, data)| {
                 Self::message_data(self.me, &self.names, ts, sender, data)
             });
-            chats.push(json!({"chat":key,"name":self.name(key),"last":last,"unread":unread,"through":through,
+            chats.push(json!({"self":thread == &Thread::Contact(ServiceId::Aci(self.me)), "chat":key,"name":self.name(key),"last":last,"unread":unread,"through":through,
                 "timer":timers.get(key).copied().unwrap_or(0)}));
         }
         Ok(Value::Array(chats))
@@ -584,7 +585,7 @@ impl Inbox<'_> {
             .map_err(|_| STORAGE)?
             .map_or(0, |(secs, _)| secs);
         emit(
-            json!({"event":"change","chat":key,"name":self.name(&key),"ts":timestamp,
+            json!({"event":"change","self":thread == Thread::Contact(ServiceId::Aci(self.me)),"chat":key,"name":self.name(&key),"ts":timestamp,
             "author":author.service_id_string(),"message":msg,"fresh":fresh,"last":last,"unread":unread,"through":through,"timer":timer}),
         );
         Ok(())
@@ -635,6 +636,7 @@ enum JobKind {
 #[derive(Debug, PartialEq)]
 enum Reply {
     Request(Option<u64>),
+    Group(u64),
     Receipts(ServiceId, Vec<u64>),
     Reads(Vec<(Aci, u64)>),
 }
@@ -980,6 +982,21 @@ impl Inbox<'_> {
                 }
             }
 
+            command @ (Command::CreateGroup { .. } | Command::UpdateGroup { .. }) => {
+                if !ready {
+                    return Err(OFFLINE);
+                }
+                let plan = self.group_plan(command)?;
+                let device = manager.clone();
+                let online = online.clone();
+                jobs.queue(Reply::Group(req.id), JobKind::Send, async move {
+                    if !*online.borrow() {
+                        return Err(OFFLINE);
+                    }
+                    plan.execute(&device).await
+                })?;
+                return Ok(None);
+            }
             command => {
                 if !ready {
                     return Err("Wait until synchronization finishes");
@@ -1062,6 +1079,11 @@ pub async fn serve(
                 Some((done, result)) = jobs.pending.next(), if !jobs.pending.is_empty() => {
                     match done {
                         Reply::Request(Some(id)) => reply(id, result),
+                        Reply::Group(id) => {
+                            // Publish new IDs and any intervening server edits before the callback.
+                            emit(inbox.refresh_event().await);
+                            reply(id, result);
+                        }
                         Reply::Request(None) => {}
                         Reply::Receipts(peer, timestamps) => {
                             jobs.receipts_done(inbox.unread, peer, timestamps, result).await;

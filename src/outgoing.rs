@@ -391,22 +391,56 @@ fn image_response(
     ))
 }
 
+pub fn group_photo(path: &Path) -> Result<Vec<u8>> {
+    let (_, data) = read_file(path)?;
+    let format = image::guess_format(&data).map_err(|_| "Choose a JPEG, PNG, GIF or WebP image")?;
+    let mut reader = ImageReader::with_format(Cursor::new(data), format);
+    reader.limits(limits());
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|_| "Invalid or oversized image")?;
+    let orientation = decoder
+        .orientation()
+        .map_err(|_| "Invalid image orientation")?;
+    let mut image =
+        DynamicImage::from_decoder(decoder).map_err(|_| "Invalid or oversized image")?;
+    image.apply_orientation(orientation);
+    let side = image.width().min(image.height()).min(512);
+    if side == 0 {
+        return Err("Empty image");
+    }
+    // Re-encode just the pixels, dropping location and other metadata.
+    // Composite transparent pixels so invisible RGB data stays private.
+    let mut photo = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        side,
+        side,
+        image::Rgb([255; 3]),
+    ));
+    image::imageops::overlay(&mut photo, &square(image).thumbnail_exact(side, side), 0, 0);
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 85)
+        .encode_image(&photo)
+        .map_err(|_| "Could not encode group image")?;
+    Ok(bytes)
+}
+
+fn square(image: DynamicImage) -> DynamicImage {
+    let side = image.width().min(image.height());
+    image.crop_imm(
+        (image.width() - side) / 2,
+        (image.height() - side) / 2,
+        side,
+        side,
+    )
+}
+
 pub fn avatar_png(data: Vec<u8>) -> Result<String> {
     if data.len() > MAX_PREVIEW {
         return Err("Avatar exceeds 8 MiB");
     }
     let format = image::guess_format(&data).map_err(|_| "Unknown avatar format")?;
     let image = decode(&data, format)?;
-    let side = image.width().min(image.height());
-    let mut icon = image
-        .crop_imm(
-            (image.width() - side) / 2,
-            (image.height() - side) / 2,
-            side,
-            side,
-        )
-        .thumbnail_exact(24, 24)
-        .into_rgba8();
+    let mut icon = square(image).thumbnail_exact(24, 24).into_rgba8();
     // Soften the outer pixel of the circle against any Emacs theme.
     for (x, y, pixel) in icon.enumerate_pixels_mut() {
         let distance = (x as f32 - 11.5).hypot(y as f32 - 11.5);
@@ -737,6 +771,29 @@ mod tests {
         assert!(save_new(&dir.path().join("missing/file.bin"), b"x").is_err());
         // Only the saved file remains: no temporary leftovers.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn group_photo_crops_resizes_and_rejects_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.png");
+        let image = image::RgbaImage::from_fn(1200, 600, |x, _| {
+            if (300..900).contains(&x) {
+                image::Rgba([1, 2, 3, 0])
+            } else {
+                image::Rgba([255, 0, 0, 255])
+            }
+        });
+        image.save(&path).unwrap();
+        let jpeg = group_photo(&path).unwrap();
+        let result = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg)
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(result.dimensions(), (512, 512));
+        assert!(result.pixels().all(|p| p.0.iter().all(|v| *v > 245)));
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(group_photo(&path).is_err());
+        assert!(group_photo(dir.path()).is_err());
     }
 
     #[test]

@@ -48,6 +48,17 @@ pub enum Command {
         passphrase: String,
     },
     Refresh,
+    CreateGroup {
+        title: String,
+        description: Option<String>,
+        avatar: Option<PathBuf>,
+        members: Vec<String>,
+    },
+    UpdateGroup {
+        chat: String,
+        revision: u32,
+        change: GroupEdit,
+    },
     Info {
         chat: String,
     },
@@ -118,6 +129,20 @@ pub enum Command {
         reads: Vec<(Aci, u64)>,
     },
     Unlink,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GroupEdit {
+    Title { title: String },
+    Description { description: String },
+    Avatar { path: PathBuf },
+    ClearAvatar,
+    Add { member: String },
+    Remove { member: String },
+    Promote { member: String },
+    Demote { member: String },
+    Revoke { member: String },
 }
 
 pub fn emit(event: Value) {

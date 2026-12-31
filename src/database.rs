@@ -46,6 +46,7 @@ pub struct Database {
     pub presage: SqliteStore,
     messages: SqlitePool,
     pub contact_writes: Arc<Mutex<()>>,
+    pub group_writes: Arc<Mutex<()>>,
 }
 
 impl Deref for Database {
@@ -173,6 +174,7 @@ impl Database {
             presage,
             messages,
             contact_writes: Default::default(),
+            group_writes: Default::default(),
         })
     }
 
