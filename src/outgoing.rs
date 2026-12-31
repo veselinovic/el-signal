@@ -3,6 +3,8 @@
 
 //! User-initiated actions. Resolve message authors and attachment pointers
 //! from local encrypted history, never from client-supplied identity fields.
+mod files;
+
 use crate::{MessageRef, Result, client::Device};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{
@@ -10,7 +12,7 @@ use image::{
     codecs::gif::{GifDecoder, GifEncoder, Repeat},
 };
 use presage::{
-    libsignal_service::{content::ContentBody, protocol::ServiceId, sender::AttachmentSpec},
+    libsignal_service::{content::ContentBody, protocol::ServiceId},
     proto::{
         AttachmentPointer, DataMessage, EditMessage, GroupContextV2,
         data_message::{
@@ -21,8 +23,7 @@ use presage::{
 };
 use serde::Deserialize;
 use std::{
-    fs::File,
-    io::{Cursor, Read, Write},
+    io::{Cursor, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
@@ -67,49 +68,6 @@ pub enum Action {
     Delete {
         target: MessageRef,
     },
-}
-
-fn read_file(path: &Path) -> Result<(AttachmentSpec, Vec<u8>)> {
-    if !path.is_absolute() || !path.is_file() {
-        return Err("Choose a local file");
-    }
-    let mut data = Vec::new();
-    File::open(path)
-        .and_then(|f| f.take(MAX_FILE + 1).read_to_end(&mut data))
-        .map_err(|_| "Cannot read attachment")?;
-    if data.is_empty() || data.len() as u64 > MAX_FILE {
-        return Err("Choose a nonempty file up to 25 MiB");
-    }
-    let content_type = match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "pdf" => "application/pdf",
-        "txt" => "text/plain",
-        _ => "application/octet-stream",
-    };
-    Ok((
-        AttachmentSpec {
-            content_type: content_type.into(),
-            length: data.len(),
-            file_name: path.file_name().map(|s| s.to_string_lossy().into_owned()),
-            preview: None,
-            voice_note: None,
-            borderless: None,
-            width: None,
-            height: None,
-            caption: None,
-            blur_hash: None,
-        },
-        data,
-    ))
 }
 
 pub async fn download(
@@ -206,12 +164,7 @@ async fn clip_gif(data: Vec<u8>, ffmpeg: &Path) -> Result<String> {
     if !ffmpeg.is_absolute() {
         return Err(FAILED);
     }
-    let mut clip = tempfile::Builder::new()
-        .prefix("el-signal-clip-")
-        .tempfile()
-        .map_err(|_| FAILED)?;
-    clip.write_all(&data).map_err(|_| FAILED)?;
-    drop(data);
+    let clip = files::prepare_clip(data).await?;
     let mut child = tokio::process::Command::new(ffmpeg)
         .args([
             "-nostdin",
@@ -392,7 +345,7 @@ fn image_response(
 }
 
 pub fn group_photo(path: &Path) -> Result<Vec<u8>> {
-    let (_, data) = read_file(path)?;
+    let (_, data) = files::read_file(path)?;
     let format = image::guess_format(&data).map_err(|_| "Choose a JPEG, PNG, GIF or WebP image")?;
     let mut reader = ImageReader::with_format(Cursor::new(data), format);
     reader.limits(limits());
@@ -553,7 +506,7 @@ pub async fn compose(
         Action::Poll { .. } => unreachable!(),
         Action::Vote { target, .. } | Action::EndPoll { target } => target.parts()?,
         Action::Attach { path } => {
-            let (spec, bytes) = read_file(path)?;
+            let (spec, bytes) = files::read_upload(path.clone()).await?;
             data.attachments.push(
                 manager
                     .upload_attachment(spec, bytes)
