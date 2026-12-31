@@ -20,6 +20,12 @@ pub const RECEIPT_ATTEMPTS: i64 = 8;
 
 pub struct Unread(SqliteConnection);
 
+// Apply backoff only if at least one item from this batch still needs delivery.
+pub enum BatchState {
+    Cleared,
+    Pending,
+}
+
 pub(crate) fn keys(thread: &Thread) -> (Option<Uuid>, Option<&[u8]>) {
     match thread {
         Thread::Contact(user) => (Some(user.raw_uuid()), None),
@@ -326,7 +332,11 @@ impl Unread {
     }
 
     // Sent, or deliberately dropped (privacy setting off, blocked peer).
-    pub async fn clear_receipts(&mut self, peer: ServiceId, timestamps: &[u64]) -> Result<()> {
+    pub async fn clear_receipts(
+        &mut self,
+        peer: ServiceId,
+        timestamps: &[u64],
+    ) -> Result<BatchState> {
         let mut tx = self.0.begin().await.map_err(|_| ERROR)?;
         for ts in timestamps {
             sqlx::query("DELETE FROM el_signal_receipt WHERE peer=? AND ts=?")
@@ -336,27 +346,40 @@ impl Unread {
                 .await
                 .map_err(|_| ERROR)?;
         }
-        tx.commit().await.map_err(|_| ERROR)
+        tx.commit().await.map_err(|_| ERROR)?;
+        Ok(BatchState::Cleared)
     }
 
     // Count a failed delivery. Receipts that keep failing (an unregistered
     // peer, say) are given up after RECEIPT_ATTEMPTS tries.
-    pub async fn fail_receipts(&mut self, peer: ServiceId, timestamps: &[u64]) -> Result<()> {
+    pub async fn fail_receipts(
+        &mut self,
+        peer: ServiceId,
+        timestamps: &[u64],
+    ) -> Result<BatchState> {
         let mut tx = self.0.begin().await.map_err(|_| ERROR)?;
+        let mut state = BatchState::Cleared;
         for ts in timestamps {
-            sqlx::query("UPDATE el_signal_receipt SET attempts=attempts+1 WHERE peer=? AND ts=?")
-                .bind(peer.service_id_string())
-                .bind(*ts as i64)
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| ERROR)?;
+            let attempts = sqlx::query_scalar::<_, i64>(
+                "UPDATE el_signal_receipt SET attempts=attempts+1 WHERE peer=? AND ts=?
+                 RETURNING attempts",
+            )
+            .bind(peer.service_id_string())
+            .bind(*ts as i64)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| ERROR)?;
+            if attempts.is_some_and(|n| n < RECEIPT_ATTEMPTS) {
+                state = BatchState::Pending;
+            }
         }
         sqlx::query("DELETE FROM el_signal_receipt WHERE attempts>=?")
             .bind(RECEIPT_ATTEMPTS)
             .execute(&mut *tx)
             .await
             .map_err(|_| ERROR)?;
-        tx.commit().await.map_err(|_| ERROR)
+        tx.commit().await.map_err(|_| ERROR)?;
+        Ok(state)
     }
 
     pub async fn timers(&mut self, thread: &Thread, start: i64, end: i64) -> Result<Timers> {
@@ -399,34 +422,40 @@ impl Unread {
             .collect())
     }
 
-    pub async fn clear_reads(&mut self, reads: &[(Aci, u64)]) -> Result<()> {
+    pub async fn clear_reads(&mut self, reads: &[(Aci, u64)]) -> Result<BatchState> {
         self.settle_reads(reads, true).await
     }
 
     // As with receipts, stop retrying after RECEIPT_ATTEMPTS tries.
-    pub async fn fail_reads(&mut self, reads: &[(Aci, u64)]) -> Result<()> {
+    pub async fn fail_reads(&mut self, reads: &[(Aci, u64)]) -> Result<BatchState> {
         self.settle_reads(reads, false).await
     }
 
-    async fn settle_reads(&mut self, reads: &[(Aci, u64)], sent: bool) -> Result<()> {
+    async fn settle_reads(&mut self, reads: &[(Aci, u64)], sent: bool) -> Result<BatchState> {
         let mut tx = self.0.begin().await.map_err(|_| ERROR)?;
+        let mut state = BatchState::Cleared;
         for (author, ts) in reads {
-            sqlx::query(
-                "UPDATE el_signal_read_sync SET attempts=attempts+? WHERE author=? AND ts=?",
+            let attempts = sqlx::query_scalar::<_, i64>(
+                "UPDATE el_signal_read_sync SET attempts=attempts+? WHERE author=? AND ts=?
+                 RETURNING attempts",
             )
             .bind(if sent { RECEIPT_ATTEMPTS } else { 1 })
             .bind(ServiceId::Aci(*author).service_id_string())
             .bind(*ts as i64)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|_| ERROR)?;
+            if attempts.is_some_and(|n| n < RECEIPT_ATTEMPTS) {
+                state = BatchState::Pending;
+            }
         }
         sqlx::query("DELETE FROM el_signal_read_sync WHERE attempts>=?")
             .bind(RECEIPT_ATTEMPTS)
             .execute(&mut *tx)
             .await
             .map_err(|_| ERROR)?;
-        tx.commit().await.map_err(|_| ERROR)
+        tx.commit().await.map_err(|_| ERROR)?;
+        Ok(state)
     }
 
     // Another linked device read a message at `at`. The earliest read wins.

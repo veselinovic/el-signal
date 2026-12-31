@@ -1387,6 +1387,49 @@ mod expiry_client_tests {
     }
 
     #[tokio::test]
+    async fn exhausted_batches_do_not_delay_new_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::tests::fixture(dir.path()).await;
+        let me = Aci::from(Uuid::from_u128(456));
+        let mut unread = Unread::open(&dir.path().join("device.sqlite"), "fixture", me)
+            .await
+            .unwrap();
+        let mut jobs = Jobs::default();
+        let peer = timed(1000).metadata.sender;
+        let thread = Thread::Contact(peer);
+        store.save_message(&thread, timed(1000)).await.unwrap();
+        unread.read_with(&thread, i64::MAX, true).await.unwrap();
+        let reads = unread.pending_reads().await.unwrap();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(
+            unread.pending_receipts().await.unwrap(),
+            vec![(peer, vec![1000])]
+        );
+        for _ in 0..RECEIPT_ATTEMPTS {
+            jobs.receipts_done(&mut unread, peer, vec![1000], Err("failed"))
+                .await;
+            jobs.reads_done(&mut unread, reads.clone(), Err("failed"))
+                .await;
+        }
+        assert!(unread.pending_receipts().await.unwrap().is_empty());
+        assert!(unread.pending_reads().await.unwrap().is_empty());
+
+        // No scan of the empty queues intervenes before this next read.
+        store.save_message(&thread, timed(2000)).await.unwrap();
+        unread.read_with(&thread, i64::MAX, true).await.unwrap();
+        let now = Instant::now();
+        assert_eq!(
+            (
+                jobs.retry.ready(RetryKey::Peer(peer), now),
+                jobs.retry.ready(RetryKey::ReadSync, now)
+            ),
+            (true, true)
+        );
+        store.close().await.unwrap();
+        unread.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn read_syncs_retry_with_backoff_but_not_for_being_offline() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::tests::fixture(dir.path()).await;

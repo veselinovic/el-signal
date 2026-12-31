@@ -15,6 +15,7 @@ use crate::{
     protocol::{Feedback, Message, Quote},
     reply,
     store::{Change, ChatStore},
+    unread::BatchState,
 };
 use futures::{StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
 use presage::{
@@ -820,7 +821,7 @@ impl Jobs {
             Err(OFFLINE) => return,
             Err(_) => unread.fail_reads(&reads).await,
         };
-        self.batch_done(key, result.is_ok() && stored.is_ok());
+        self.batch_done(key, stored);
     }
 
     async fn receipts_done(
@@ -837,11 +838,11 @@ impl Jobs {
             Err(OFFLINE) => return,
             Err(_) => unread.fail_receipts(peer, &timestamps).await,
         };
-        self.batch_done(key, result.is_ok() && stored.is_ok());
+        self.batch_done(key, stored);
     }
 
-    fn batch_done(&mut self, key: RetryKey, cleared: bool) {
-        if cleared {
+    fn batch_done(&mut self, key: RetryKey, stored: Result<BatchState>) {
+        if matches!(stored, Ok(BatchState::Cleared)) {
             self.retry.clear(key);
             // More work may have arrived while this batch was in flight.
             self.receipts_now();
