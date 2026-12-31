@@ -5,8 +5,9 @@ use super::MAX_FILE;
 use crate::Result;
 use presage::libsignal_service::sender::AttachmentSpec;
 use std::{
-    fs::File,
+    fs::{File, Permissions},
     io::{Read, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -81,6 +82,50 @@ pub(super) fn read_file(path: &Path) -> Result<(AttachmentSpec, Vec<u8>)> {
     ))
 }
 
+pub(super) async fn check_destination(path: PathBuf) -> Result<PathBuf> {
+    const INVALID: &str = "Choose a new local file";
+    if !path.is_absolute() {
+        return Err(INVALID);
+    }
+    file_work(INVALID, move || {
+        if path.exists() {
+            return Err(INVALID);
+        }
+        Ok(path)
+    })
+    .await
+}
+
+const SAVE_FAILED: &str = "Cannot save attachment";
+
+async fn stage_download(path: PathBuf, data: Vec<u8>) -> Result<NamedTempFile> {
+    file_work(SAVE_FAILED, move || {
+        let dir = path.parent().ok_or(SAVE_FAILED)?;
+        let mut file = tempfile::Builder::new()
+            .prefix(".el-signal-download-")
+            .permissions(Permissions::from_mode(0o600))
+            .tempfile_in(dir)
+            .map_err(|_| SAVE_FAILED)?;
+        file.write_all(&data)
+            .and_then(|()| file.as_file().sync_all())
+            .map_err(|_| SAVE_FAILED)?;
+        Ok(file)
+    })
+    .await
+}
+
+// A blocking worker can outlive a cancelled request. Only the live future
+// may publish the file. This final metadata operation can still block.
+fn publish_download(file: NamedTempFile, path: &Path) -> Result<()> {
+    file.persist_noclobber(path).map_err(|_| SAVE_FAILED)?;
+    Ok(())
+}
+
+pub(super) async fn save_new(path: &Path, data: Vec<u8>) -> Result<()> {
+    let file = stage_download(path.to_owned(), data).await?;
+    publish_download(file, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +163,76 @@ mod tests {
         assert_eq!(bytes.len(), LIMIT as usize);
         file.as_file().set_len(LIMIT + 1).unwrap();
         assert!(read_upload(path).await.is_err());
+    }
+
+    // Keep the one blocking thread occupied until the save has been polled.
+    // A subsequent job on that same thread lets us wait for detached writes.
+    fn race_download(cancel: bool) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.bin");
+        runtime.block_on(async {
+            let (release, blocked) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _ = blocked.recv_timeout(Duration::from_secs(5));
+            });
+            let mut save = Box::pin(save_new(&path, b"download".to_vec()));
+            assert!(futures::poll!(&mut save).is_pending());
+            if cancel {
+                drop(save);
+                release.send(()).unwrap();
+            } else {
+                std::fs::write(&path, b"existing").unwrap();
+                release.send(()).unwrap();
+                assert!(save.await.is_err());
+            }
+            worker.await.unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+        });
+        drop(runtime);
+        if cancel {
+            assert!(!path.exists());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        } else {
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn cancelled_download_never_publishes() {
+        race_download(true);
+    }
+
+    #[test]
+    fn destination_created_during_download_survives() {
+        race_download(false);
+    }
+
+    #[tokio::test]
+    async fn downloads_never_replace_files_or_leave_partial_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.bin");
+        assert!(check_destination("relative.bin".into()).await.is_err());
+        assert_eq!(check_destination(path.clone()).await.unwrap(), path);
+        save_new(&path, b"first".to_vec()).await.unwrap();
+        assert!(check_destination(path.clone()).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(save_new(&path, b"second".to_vec()).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert!(
+            save_new(&dir.path().join("missing/file.bin"), b"x".to_vec())
+                .await
+                .is_err()
+        );
+        // Only the saved file remains: no temporary leftovers.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

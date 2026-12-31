@@ -23,8 +23,7 @@ use presage::{
 };
 use serde::Deserialize;
 use std::{
-    io::{Cursor, Write},
-    os::unix::fs::PermissionsExt,
+    io::Cursor,
     path::{Path, PathBuf},
 };
 
@@ -77,33 +76,13 @@ pub async fn download(
     index: usize,
     path: PathBuf,
 ) -> Result<()> {
-    if !path.is_absolute() || path.exists() {
-        return Err("Choose a new local file");
-    }
+    let path = files::check_destination(path).await?;
     let pointer = attachment(manager, thread, ts, index).await?;
     if pointer.size.is_none_or(|n| u64::from(n) > MAX_FILE) {
         return Err("Unknown attachment size or over 25 MiB");
     }
     let data = crate::attachments::fetch(manager, &pointer, MAX_FILE as usize).await?;
-    save_new(&path, &data)
-}
-
-// Write next to the destination, then link it into place without replacing
-// anything. A failed write or a cancelled request leaves no partial file:
-// the temporary file is removed when dropped.
-fn save_new(path: &Path, data: &[u8]) -> Result<()> {
-    const FAILED: &str = "Cannot save attachment";
-    let dir = path.parent().ok_or(FAILED)?;
-    let mut file = tempfile::Builder::new()
-        .prefix(".el-signal-download-")
-        .permissions(std::fs::Permissions::from_mode(0o600))
-        .tempfile_in(dir)
-        .map_err(|_| FAILED)?;
-    file.write_all(data)
-        .and_then(|()| file.as_file().sync_all())
-        .map_err(|_| FAILED)?;
-    file.persist_noclobber(path).map_err(|_| FAILED)?;
-    Ok(())
+    files::save_new(&path, data).await
 }
 
 async fn attachment(
@@ -707,23 +686,6 @@ mod tests {
         };
         assert_eq!(reaction.parse_target_author_aci(), Some(aci));
         assert!(aci_binary(ServiceId::Pni(uuid.into())).is_none());
-    }
-
-    #[test]
-    fn downloads_never_replace_files_or_leave_partial_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("file.bin");
-        save_new(&path, b"first").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"first");
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(save_new(&path, b"second").is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"first");
-        assert!(save_new(&dir.path().join("missing/file.bin"), b"x").is_err());
-        // Only the saved file remains: no temporary leftovers.
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
