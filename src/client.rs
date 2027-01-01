@@ -3,9 +3,11 @@
 
 mod groups;
 mod info;
+mod jobs;
 mod network;
 mod retry;
 
+use jobs::{JobError, JobResult};
 use network::{network, receive};
 use retry::{RetryKey, RetrySchedule};
 use tokio::time::Instant;
@@ -17,7 +19,7 @@ use crate::{
     store::{Change, ChatStore},
     unread::BatchState,
 };
-use futures::{StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
+use futures::{StreamExt, TryFutureExt, future::LocalBoxFuture, stream::FuturesUnordered};
 use presage::{
     Manager,
     libsignal_service::{
@@ -644,9 +646,7 @@ enum Reply {
     Receipts(ServiceId, Vec<u64>),
     Reads(Vec<(Aci, u64)>),
 }
-type Response = (Reply, Result<Value>);
-
-const OFFLINE: &str = "Wait until synchronization finishes";
+type Response = (Reply, JobResult);
 
 // Keep Signal sends (including activity) serialized. File transfers have
 // independent capacity and all work is dropped with the session.
@@ -755,9 +755,11 @@ impl Jobs {
                     return Ok(Value::Null);
                 }
                 if !*online.borrow() {
-                    return Err(OFFLINE);
+                    return Err(JobError::Offline);
                 }
-                network(&mut device, &thread, command).await
+                network(&mut device, &thread, command)
+                    .await
+                    .map_err(JobError::Failed)
             };
             if self
                 .queue(Reply::Receipts(peer, timestamps), JobKind::Send, job)
@@ -797,9 +799,11 @@ impl Jobs {
         };
         let job = async move {
             if !*online.borrow() {
-                return Err(OFFLINE);
+                return Err(JobError::Offline);
             }
-            network(&mut device, &me, command).await
+            network(&mut device, &me, command)
+                .await
+                .map_err(JobError::Failed)
         };
         if self.queue(Reply::Reads(reads), JobKind::Send, job).is_ok() {
             self.retry.in_flight.insert(key);
@@ -812,14 +816,14 @@ impl Jobs {
         &mut self,
         unread: &mut crate::unread::Unread,
         reads: Vec<(Aci, u64)>,
-        result: Result<Value>,
+        result: JobResult,
     ) {
         let key = RetryKey::ReadSync;
         self.retry.in_flight.remove(&key);
         let stored = match result {
             Ok(_) => unread.clear_reads(&reads).await,
-            Err(OFFLINE) => return,
-            Err(_) => unread.fail_reads(&reads).await,
+            Err(JobError::Offline) => return,
+            Err(JobError::Failed(_)) => unread.fail_reads(&reads).await,
         };
         self.batch_done(key, stored);
     }
@@ -829,14 +833,14 @@ impl Jobs {
         unread: &mut crate::unread::Unread,
         peer: ServiceId,
         timestamps: Vec<u64>,
-        result: Result<Value>,
+        result: JobResult,
     ) {
         let key = RetryKey::Peer(peer);
         self.retry.in_flight.remove(&key);
         let stored = match result {
             Ok(_) => unread.clear_receipts(peer, &timestamps).await,
-            Err(OFFLINE) => return,
-            Err(_) => unread.fail_receipts(peer, &timestamps).await,
+            Err(JobError::Offline) => return,
+            Err(JobError::Failed(_)) => unread.fail_receipts(peer, &timestamps).await,
         };
         self.batch_done(key, stored);
     }
@@ -855,7 +859,7 @@ impl Jobs {
         &self,
         reply: Reply,
         lane: JobKind,
-        job: impl Future<Output = Result<Value>> + 'static,
+        job: impl Future<Output = JobResult> + 'static,
     ) -> Result<()> {
         // Leave queue space for user sends even with many open image-heavy chats.
         let (gate, limit) = match lane {
@@ -944,7 +948,7 @@ impl Inbox<'_> {
                 jobs.queue(
                     Reply::Request(Some(req.id)),
                     JobKind::Search,
-                    self.search(&chat, query),
+                    self.search(&chat, query).map_err(JobError::Failed),
                 )?;
                 return Ok(None);
             }
@@ -952,7 +956,7 @@ impl Inbox<'_> {
                 self.history(&chat, before, 50).await.map(Value::Array)
             }
             Command::Unlock { .. } => Err("Already unlocked"),
-            Command::Unlink if !ready => Err("Wait until synchronization finishes"),
+            Command::Unlink if !ready => Err(JobError::Offline.message()),
             Command::Unlink if jobs.has_sends() => Err("Wait for pending sends to finish"),
             Command::Unlink => {
                 if matches!(
@@ -967,22 +971,22 @@ impl Inbox<'_> {
 
             command @ (Command::CreateGroup { .. } | Command::UpdateGroup { .. }) => {
                 if !ready {
-                    return Err(OFFLINE);
+                    return Err(JobError::Offline.message());
                 }
                 let plan = self.group_plan(command)?;
                 let device = manager.clone();
                 let online = online.clone();
                 jobs.queue(Reply::Group(req.id), JobKind::Send, async move {
                     if !*online.borrow() {
-                        return Err(OFFLINE);
+                        return Err(JobError::Offline);
                     }
-                    plan.execute(&device).await
+                    plan.execute(&device).await.map_err(JobError::Failed)
                 })?;
                 return Ok(None);
             }
             command => {
                 if !ready {
-                    return Err("Wait until synchronization finishes");
+                    return Err(JobError::Offline.message());
                 }
                 let (chat, lane) = match &command {
                     Command::Send { chat, .. }
@@ -999,9 +1003,11 @@ impl Inbox<'_> {
                 let online = online.clone();
                 jobs.queue(Reply::Request(Some(req.id)), lane, async move {
                     if !*online.borrow() {
-                        return Err(OFFLINE);
+                        return Err(JobError::Offline);
                     }
-                    network(&mut device, &thread, command).await
+                    network(&mut device, &thread, command)
+                        .await
+                        .map_err(JobError::Failed)
                 })?;
                 return Ok(None);
             }
@@ -1062,11 +1068,11 @@ pub async fn serve(
                 () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
                 Some((done, result)) = jobs.pending.next(), if !jobs.pending.is_empty() => {
                     match done {
-                        Reply::Request(Some(id)) => reply(id, result),
+                        Reply::Request(Some(id)) => reply(id, result.map_err(|error| error.message())),
                         Reply::Group(id) => {
                             // Publish new IDs and any intervening server edits before the callback.
                             emit(inbox.refresh_event().await);
-                            reply(id, result);
+                            reply(id, result.map_err(|error| error.message()));
                         }
                         Reply::Request(None) => {}
                         Reply::Receipts(peer, timestamps) => {

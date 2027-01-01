@@ -123,18 +123,28 @@ mod jobs_and_inbox {
         jobs.retry.scan = None;
         // Dropping the connection is not a delivery failure.
         jobs.retry.in_flight.insert(RetryKey::Peer(peer));
-        jobs.receipts_done(&mut unread, peer, read.clone(), Err(OFFLINE))
+        jobs.receipts_done(&mut unread, peer, read.clone(), Err(JobError::Offline))
             .await;
         assert!(jobs.retry.in_flight.is_empty());
         for _ in 1..RECEIPT_ATTEMPTS {
-            jobs.receipts_done(&mut unread, peer, read.clone(), Err("failed"))
-                .await;
+            jobs.receipts_done(
+                &mut unread,
+                peer,
+                read.clone(),
+                Err(JobError::Failed("failed")),
+            )
+            .await;
             assert_eq!(unread.pending_receipts().await.unwrap().len(), 1);
         }
         // Failures back off instead of retrying in a hot loop.
         assert!(!jobs.receipts_due());
-        jobs.receipts_done(&mut unread, peer, read.clone(), Err("failed"))
-            .await;
+        jobs.receipts_done(
+            &mut unread,
+            peer,
+            read.clone(),
+            Err(JobError::Failed("failed")),
+        )
+        .await;
         assert!(unread.pending_receipts().await.unwrap().is_empty());
 
         // A plain read queues nothing; a successful send clears the queue.
@@ -184,7 +194,7 @@ mod jobs_and_inbox {
             .in_flight
             .extend([RetryKey::Peer(a), RetryKey::Peer(b)]);
         jobs.retry.scan = None;
-        jobs.receipts_done(&mut unread, a, vec![7], Err("failed"))
+        jobs.receipts_done(&mut unread, a, vec![7], Err(JobError::Failed("failed")))
             .await;
         assert!(!jobs.receipts_due());
         jobs.receipts_done(&mut unread, b, vec![8], Ok(Value::Null))
@@ -1387,6 +1397,42 @@ mod expiry_client_tests {
     }
 
     #[tokio::test]
+    async fn offline_is_classified_by_variant() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::tests::fixture(dir.path()).await;
+        let me = Aci::from(Uuid::from_u128(456));
+        let mut unread = Unread::open(&dir.path().join("device.sqlite"), "fixture", me)
+            .await
+            .unwrap();
+        let msg = timed(1000);
+        let peer = msg.metadata.sender;
+        let thread = Thread::Contact(peer);
+        store.save_message(&thread, msg).await.unwrap();
+        unread.read_with(&thread, i64::MAX, true).await.unwrap();
+        let reads = unread.pending_reads().await.unwrap();
+        let mut jobs = Jobs::default();
+        let offline = JobError::Offline;
+        let failed = JobError::Failed("Wait until synchronization finishes");
+        assert_eq!(offline.message(), failed.message());
+        for (error, expected) in [(offline, 0), (failed, 1)] {
+            jobs.receipts_done(&mut unread, peer, vec![1000], Err(error))
+                .await;
+            jobs.reads_done(&mut unread, reads.clone(), Err(error))
+                .await;
+            let attempts: (i64, i64) = sqlx::query_as(
+                "SELECT r.attempts, s.attempts FROM el_signal_receipt r
+                 JOIN el_signal_read_sync s ON r.ts = s.ts WHERE r.ts = 1000",
+            )
+            .fetch_one(unread.connection())
+            .await
+            .unwrap();
+            assert_eq!(attempts, (expected, expected));
+        }
+        store.close().await.unwrap();
+        unread.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn exhausted_batches_do_not_delay_new_work() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::tests::fixture(dir.path()).await;
@@ -1406,9 +1452,14 @@ mod expiry_client_tests {
             vec![(peer, vec![1000])]
         );
         for _ in 0..RECEIPT_ATTEMPTS {
-            jobs.receipts_done(&mut unread, peer, vec![1000], Err("failed"))
-                .await;
-            jobs.reads_done(&mut unread, reads.clone(), Err("failed"))
+            jobs.receipts_done(
+                &mut unread,
+                peer,
+                vec![1000],
+                Err(JobError::Failed("failed")),
+            )
+            .await;
+            jobs.reads_done(&mut unread, reads.clone(), Err(JobError::Failed("failed")))
                 .await;
         }
         assert!(unread.pending_receipts().await.unwrap().is_empty());
@@ -1445,12 +1496,12 @@ mod expiry_client_tests {
         assert_eq!(reads.len(), 1);
         let mut jobs = Jobs::default();
         for _ in 0..=RECEIPT_ATTEMPTS {
-            jobs.reads_done(&mut unread, reads.clone(), Err(OFFLINE))
+            jobs.reads_done(&mut unread, reads.clone(), Err(JobError::Offline))
                 .await;
         }
         assert_eq!(unread.pending_reads().await.unwrap(), reads);
         jobs.retry.scan = None;
-        jobs.reads_done(&mut unread, reads.clone(), Err("failed"))
+        jobs.reads_done(&mut unread, reads.clone(), Err(JobError::Failed("failed")))
             .await;
         assert_eq!(unread.pending_reads().await.unwrap(), reads);
         assert!(jobs.retry.scan.is_some() && !jobs.receipts_due());
