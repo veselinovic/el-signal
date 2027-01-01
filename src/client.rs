@@ -1,25 +1,22 @@
 // Copyright (C) 2026 el-signal contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod dispatch;
 mod groups;
 mod info;
 mod jobs;
 mod network;
 mod retry;
 
-use jobs::{JobError, JobResult};
-use network::{network, receive};
-use retry::{RetryKey, RetrySchedule};
-use tokio::time::Instant;
-
 use crate::{
     Command, Input, Result, emit,
     protocol::{Event, Feedback, Message, Quote},
     reply,
     store::{Change, ChatStore},
-    unread::BatchState,
 };
-use futures::{StreamExt, TryFutureExt, future::LocalBoxFuture, stream::FuturesUnordered};
+use futures::future::LocalBoxFuture;
+use jobs::{Jobs, Reply};
+use network::receive;
 use presage::{
     Manager,
     libsignal_service::{
@@ -31,10 +28,8 @@ use presage::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
 use std::{collections::HashMap, time::Duration};
-use tokio::sync::Semaphore;
-use tokio::{sync::mpsc::UnboundedReceiver, time::timeout};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 pub type Device = Manager<ChatStore, Registered>;
 const STORAGE: &str = "Could not read local Signal data";
@@ -644,391 +639,6 @@ impl Inbox<'_> {
     }
 }
 
-enum JobKind {
-    Search,
-    Send,
-    Transfer,
-}
-
-// Requests carry the frontend's id. Internal work, like read receipts,
-// has none and is never answered; its outcome updates the receipt queue.
-#[derive(Debug, PartialEq)]
-enum Reply {
-    Request(Option<u64>),
-    Group(u64),
-    Receipts(ServiceId, Vec<u64>),
-    Reads(Vec<(Aci, u64)>),
-}
-type Response = (Reply, JobResult);
-
-// Keep Signal sends (including activity) serialized. File transfers have
-// independent capacity and all work is dropped with the session.
-struct Jobs {
-    pending: FuturesUnordered<LocalBoxFuture<'static, Response>>,
-    sends: Arc<Semaphore>,
-    outstanding_sends: std::rc::Rc<std::cell::Cell<usize>>,
-    transfers: Arc<Semaphore>,
-    searches: Arc<Semaphore>,
-    // No persisted receipts go out before the frontend confirms its opt-in.
-    receipts_enabled: std::rc::Rc<std::cell::Cell<bool>>,
-    retry: RetrySchedule,
-}
-
-impl Default for Jobs {
-    fn default() -> Self {
-        Self {
-            pending: FuturesUnordered::new(),
-            sends: Arc::new(Semaphore::new(1)),
-            outstanding_sends: Default::default(),
-            transfers: Arc::new(Semaphore::new(3)),
-            searches: Arc::new(Semaphore::new(1)),
-            receipts_enabled: Default::default(),
-            retry: RetrySchedule::default(),
-        }
-    }
-}
-
-impl Jobs {
-    fn has_sends(&self) -> bool {
-        self.outstanding_sends.get() != 0
-    }
-
-    async fn receipt_policy(
-        &mut self,
-        unread: &mut crate::unread::Unread,
-        enabled: bool,
-    ) -> Result<()> {
-        if enabled {
-            self.receipts_enabled.set(true);
-            self.receipts_now();
-        } else {
-            // Invalidate jobs still waiting for the send permit. A later opt-in
-            // must not revive them, even if the semaphore is still occupied.
-            self.receipts_enabled.set(false);
-            self.receipts_enabled = Default::default();
-            self.retry.retain_peers(&[]);
-            unread.discard_receipts().await?;
-        }
-        Ok(())
-    }
-
-    fn receipts_now(&mut self) {
-        self.retry.scan = Some(Instant::now());
-    }
-
-    fn receipts_due(&self) -> bool {
-        self.retry.scan.is_some_and(|at| at <= Instant::now())
-    }
-
-    // Reserve four slots for user sends.
-    fn can_send_batch(&mut self) -> bool {
-        if self.pending.len() >= 28 {
-            self.retry.rescan_later(Instant::now());
-            return false;
-        }
-        true
-    }
-
-    // Queue persisted receipts for every peer not already in flight.
-    // Anything that does not fit is picked up on the next pass.
-    async fn flush_receipts(
-        &mut self,
-        unread: &mut crate::unread::Unread,
-        manager: &Device,
-        online: &tokio::sync::watch::Receiver<bool>,
-    ) {
-        if !self.receipts_enabled.get() {
-            return;
-        }
-        let pending = match unread.pending_receipts().await {
-            Ok(pending) => pending,
-            Err(_) => return self.retry.rescan_later(Instant::now()),
-        };
-        self.retry.retain_peers(&pending);
-        for (peer, mut timestamps) in pending {
-            let key = RetryKey::Peer(peer);
-            if !self.retry.ready(key, Instant::now()) {
-                continue;
-            }
-            if !self.can_send_batch() {
-                return;
-            }
-            let mut device = manager.clone();
-            let online = online.clone();
-            let thread = Thread::Contact(peer);
-            // Recheck both privacy settings between batches.
-            timestamps.truncate(100);
-            let enabled = self.receipts_enabled.clone();
-            let command = Command::ReadReceipts {
-                chat: peer.service_id_string(),
-                timestamps: timestamps.clone(),
-            };
-            let job = async move {
-                if !enabled.get() {
-                    return Ok(Value::Null);
-                }
-                if !*online.borrow() {
-                    return Err(JobError::Offline);
-                }
-                network(&mut device, &thread, command)
-                    .await
-                    .map_err(JobError::Failed)
-            };
-            if self
-                .queue(Reply::Receipts(peer, timestamps), JobKind::Send, job)
-                .is_ok()
-            {
-                self.retry.in_flight.insert(key);
-            } else {
-                return self.retry.rescan_later(Instant::now());
-            }
-        }
-    }
-
-    // Start the countdown of timed messages read here on our other devices.
-    async fn flush_reads(
-        &mut self,
-        unread: &mut crate::unread::Unread,
-        manager: &Device,
-        online: &tokio::sync::watch::Receiver<bool>,
-    ) {
-        let key = RetryKey::ReadSync;
-        if !self.retry.ready(key, Instant::now()) {
-            return;
-        }
-        let reads = match unread.pending_reads().await {
-            Ok(reads) if reads.is_empty() => return self.retry.clear(key),
-            Ok(reads) => reads.into_iter().take(100).collect::<Vec<_>>(),
-            Err(_) => return self.retry.rescan_later(Instant::now()),
-        };
-        if !self.can_send_batch() {
-            return;
-        }
-        let mut device = manager.clone();
-        let online = online.clone();
-        let me = Thread::Contact(manager.registration_data().service_ids.aci().into());
-        let command = Command::ReadSync {
-            reads: reads.clone(),
-        };
-        let job = async move {
-            if !*online.borrow() {
-                return Err(JobError::Offline);
-            }
-            network(&mut device, &me, command)
-                .await
-                .map_err(JobError::Failed)
-        };
-        if self.queue(Reply::Reads(reads), JobKind::Send, job).is_ok() {
-            self.retry.in_flight.insert(key);
-        } else {
-            self.retry.rescan_later(Instant::now());
-        }
-    }
-
-    async fn reads_done(
-        &mut self,
-        unread: &mut crate::unread::Unread,
-        reads: Vec<(Aci, u64)>,
-        result: JobResult,
-    ) {
-        let key = RetryKey::ReadSync;
-        self.retry.in_flight.remove(&key);
-        let stored = match result {
-            Ok(_) => unread.clear_reads(&reads).await,
-            Err(JobError::Offline) => return,
-            Err(JobError::Failed(_)) => unread.fail_reads(&reads).await,
-        };
-        self.batch_done(key, stored);
-    }
-
-    async fn receipts_done(
-        &mut self,
-        unread: &mut crate::unread::Unread,
-        peer: ServiceId,
-        timestamps: Vec<u64>,
-        result: JobResult,
-    ) {
-        let key = RetryKey::Peer(peer);
-        self.retry.in_flight.remove(&key);
-        let stored = match result {
-            Ok(_) => unread.clear_receipts(peer, &timestamps).await,
-            Err(JobError::Offline) => return,
-            Err(JobError::Failed(_)) => unread.fail_receipts(peer, &timestamps).await,
-        };
-        self.batch_done(key, stored);
-    }
-
-    fn batch_done(&mut self, key: RetryKey, stored: Result<BatchState>) {
-        if matches!(stored, Ok(BatchState::Cleared)) {
-            self.retry.clear(key);
-            // More work may have arrived while this batch was in flight.
-            self.receipts_now();
-        } else {
-            self.retry.failed(key, Instant::now());
-        }
-    }
-
-    fn queue(
-        &self,
-        reply: Reply,
-        lane: JobKind,
-        job: impl Future<Output = JobResult> + 'static,
-    ) -> Result<()> {
-        // Leave queue space for user sends even with many open image-heavy chats.
-        let (gate, limit) = match lane {
-            JobKind::Send => (self.sends.clone(), 32),
-            JobKind::Transfer => (self.transfers.clone(), 24),
-            JobKind::Search => (self.searches.clone(), 24),
-        };
-        if self.pending.len() >= limit {
-            return Err("Too many pending requests. Try again shortly");
-        }
-        // Count accepted sends before the future is first polled.
-        let sends = matches!(lane, JobKind::Send).then(|| self.outstanding_sends.clone());
-        if let Some(count) = &sends {
-            count.set(count.get() + 1);
-        }
-        self.pending.push(Box::pin(async move {
-            let _permit = gate.acquire().await.expect("job semaphore stays open");
-            let result = job.await;
-            if let Some(count) = sends {
-                count.set(count.get() - 1);
-            }
-            (reply, result)
-        }));
-        Ok(())
-    }
-}
-
-impl Inbox<'_> {
-    async fn dispatch(
-        &mut self,
-        manager: &mut Device,
-        online: &tokio::sync::watch::Receiver<bool>,
-        jobs: &mut Jobs,
-        req: crate::Request,
-    ) -> Result<Option<Value>> {
-        let ready = *online.borrow();
-        let command = match req.command {
-            Command::ReceiptPolicy { enabled } => {
-                jobs.receipt_policy(self.unread, enabled).await?;
-                return Ok(Some(Value::Null));
-            }
-            Command::MarkRead {
-                chat,
-                through,
-                receipts,
-            } => {
-                let thread = self.lookup(&chat)?.clone();
-                // Receipts are queued in the same transaction that clears
-                // the unread rows, so neither a full network queue nor a
-                // restart can lose them.
-                let receipts =
-                    receipts && jobs.receipts_enabled.get() && manager.settings().read_receipts;
-                let read = self.unread.read_with(&thread, through, receipts).await?;
-                if (receipts && !read.receipts.is_empty()) || !read.started.is_empty() {
-                    jobs.receipts_now();
-                }
-                for (ts, author) in read.started {
-                    if let Some(author) = ServiceId::parse_from_service_id_string(&author)
-                        && let Some(event) = self.timer_event(&thread, ts, author).await?
-                    {
-                        emit(event);
-                    }
-                }
-                return Ok(Some(Value::Null));
-            }
-            other => other,
-        };
-        let result = match command {
-            Command::Refresh => self.refresh().await.map(Value::Array),
-            Command::Info { chat } => self.info(&chat).await,
-            Command::Message { chat, target } => {
-                let thread = self.lookup(&chat)?.clone();
-                let (ts, author) = target.parts()?;
-                let row = self
-                    .store
-                    .lookup_message(&thread, ts, author)
-                    .await
-                    .map_err(|_| STORAGE)?
-                    .ok_or("Message unavailable")?;
-                let mut msg = self.describe(&thread, row).await?;
-                self.add_feedback(&thread, std::slice::from_mut(&mut msg))
-                    .await?;
-                Ok(json!(msg))
-            }
-            Command::Search { chat, query } => {
-                jobs.queue(
-                    Reply::Request(Some(req.id)),
-                    JobKind::Search,
-                    self.search(&chat, query).map_err(JobError::Failed),
-                )?;
-                return Ok(None);
-            }
-            Command::History { chat, before } => {
-                self.history(&chat, before, 50).await.map(Value::Array)
-            }
-            Command::Unlock { .. } => Err("Already unlocked"),
-            Command::Unlink if !ready => Err(JobError::Offline.message()),
-            Command::Unlink if jobs.has_sends() => Err("Wait for pending sends to finish"),
-            Command::Unlink => {
-                if matches!(
-                    timeout(Duration::from_secs(30), manager.unlink_self()).await,
-                    Ok(Ok(()))
-                ) {
-                    Ok(Value::Null)
-                } else {
-                    Err("Cannot unlink. Check linked devices on your phone")
-                }
-            }
-
-            command @ (Command::CreateGroup { .. } | Command::UpdateGroup { .. }) => {
-                if !ready {
-                    return Err(JobError::Offline.message());
-                }
-                let plan = self.group_plan(command)?;
-                let device = manager.clone();
-                let online = online.clone();
-                jobs.queue(Reply::Group(req.id), JobKind::Send, async move {
-                    if !*online.borrow() {
-                        return Err(JobError::Offline);
-                    }
-                    plan.execute(&device).await.map_err(JobError::Failed)
-                })?;
-                return Ok(None);
-            }
-            command => {
-                if !ready {
-                    return Err(JobError::Offline.message());
-                }
-                let (chat, lane) = match &command {
-                    Command::Send { chat, .. }
-                    | Command::Activity { chat, .. }
-                    | Command::ReadReceipts { chat, .. } => (chat, JobKind::Send),
-                    Command::Preview { chat, .. }
-                    | Command::OpenImage { chat, .. }
-                    | Command::Download { chat, .. }
-                    | Command::Avatar { chat } => (chat, JobKind::Transfer),
-                    _ => unreachable!(),
-                };
-                let thread = self.lookup(chat)?.clone();
-                let mut device = manager.clone();
-                let online = online.clone();
-                jobs.queue(Reply::Request(Some(req.id)), lane, async move {
-                    if !*online.borrow() {
-                        return Err(JobError::Offline);
-                    }
-                    network(&mut device, &thread, command)
-                        .await
-                        .map_err(JobError::Failed)
-                })?;
-                return Ok(None);
-            }
-        };
-        result.map(Some)
-    }
-}
-
 pub async fn serve(
     mut manager: Device,
     mut input: Input,
@@ -1051,11 +661,7 @@ pub async fn serve(
         let mut warned = false;
         emit(inbox.refresh_event().await);
         loop {
-            if *online.borrow() && jobs.receipts_due() {
-                jobs.retry.scan = None;
-                jobs.flush_receipts(inbox.unread, &manager, &online).await;
-                jobs.flush_reads(inbox.unread, &manager, &online).await;
-            }
+            jobs.flush_due(inbox.unread, &manager, &online).await;
             let wait = match inbox.expire(now()).await {
                 Ok(due) => {
                     warned = false;
@@ -1068,7 +674,7 @@ pub async fn serve(
                     Some(Duration::from_secs(30))
                 }
             };
-            let due = jobs.retry.scan;
+            let due = jobs.next_scan();
             tokio::select! {
                 Ok(()) = online.changed() => {
                     if *online.borrow() {
@@ -1079,7 +685,7 @@ pub async fn serve(
                 () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)),
                     if due.is_some_and(|_| *online.borrow()) => {}
                 () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
-                Some((done, result)) = jobs.pending.next(), if !jobs.pending.is_empty() => {
+                Some((done, result)) = jobs.next() => {
                     match done {
                         Reply::Request(Some(id)) => reply(id, result.map_err(|error| error.message())),
                         Reply::Group(id) => {
