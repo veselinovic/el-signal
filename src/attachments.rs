@@ -3,7 +3,7 @@
 
 //! Bounded attachment downloads. The CDN is unauthenticated. Use the same
 //! server configuration, digest verification and attachment cipher as Presage.
-use crate::{Result, client::Device};
+use crate::{Result, client::Device, protocol::Event};
 use futures::{AsyncRead, AsyncReadExt};
 use presage::{
     libsignal_service::{
@@ -63,8 +63,9 @@ pub async fn long_text(manager: &Device, pointer: &AttachmentPointer) -> Option<
     {
         return Some(text);
     }
-    crate::emit(serde_json::json!({"event":"warning",
-        "message":"Long message may be truncated. Check the phone or save its attachment"}));
+    crate::emit(Event::Warning {
+        message: "Long message may be truncated. Check the phone or save its attachment",
+    });
     None
 }
 

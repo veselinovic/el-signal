@@ -14,7 +14,7 @@ use tokio::time::Instant;
 
 use crate::{
     Command, Input, Result, emit,
-    protocol::{Feedback, Message, Quote},
+    protocol::{Event, Feedback, Message, Quote},
     reply,
     store::{Change, ChatStore},
     unread::BatchState,
@@ -311,12 +311,13 @@ impl Inbox<'_> {
         let ts = ts as i64;
         let author = author.service_id_string();
         let mut targets = self.feedback_for(thread, ts, ts).await?;
-        let mut event = json!(targets.remove(&(ts, author.clone())).unwrap_or_default());
-        event["event"] = json!("feedback");
-        event["chat"] = json!(id(thread));
-        event["ts"] = json!(ts);
-        event["author"] = json!(author);
-        emit(event);
+        let feedback = targets.remove(&(ts, author.clone())).unwrap_or_default();
+        emit(Event::Feedback {
+            chat: id(thread),
+            ts,
+            author,
+            feedback,
+        });
         Ok(())
     }
 
@@ -326,15 +327,18 @@ impl Inbox<'_> {
         thread: &Thread,
         ts: i64,
         author: ServiceId,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<Event>> {
         let author = author.service_id_string();
         let timers = self.unread.timers(thread, ts, ts).await?;
         Ok(timers
             .get(&(ts, author.clone()))
             .and_then(|(secs, start)| Some((secs, (*start)?)))
-            .map(|(secs, start)| {
-                json!({"event":"timer","chat":id(thread),"ts":ts,"author":author,
-                    "expire_secs":secs,"expires_at":start + secs * 1000})
+            .map(|(secs, start)| Event::Timer {
+                chat: id(thread),
+                ts,
+                author,
+                expire_secs: *secs,
+                expires_at: start + secs * 1000,
             }))
     }
 
@@ -354,8 +358,8 @@ impl Inbox<'_> {
             {
                 // Deletion already committed. Never strand this or later
                 // messages on screen if refreshing a chat fails.
-                emit(json!({"event":"removed","chat":key}));
-                emit(json!({"event":"warning","message":message}));
+                emit(Event::Removed { chat: key });
+                emit(Event::Warning { message });
             }
         }
         self.store.0.next_expiry().await.map_err(|_| EXPIRY)
@@ -383,14 +387,14 @@ impl Inbox<'_> {
         Ok(())
     }
 
-    async fn refresh_event(&mut self) -> Value {
+    async fn refresh_event(&mut self) -> Event {
         match self.refresh().await {
-            Ok(chats) => json!({"event":"inbox","chats":chats}),
-            Err(message) => json!({"event":"warning","message":message}),
+            Ok(chats) => Event::Inbox { chats },
+            Err(message) => Event::Warning { message },
         }
     }
 
-    async fn refresh(&mut self) -> Result<Value> {
+    async fn refresh(&mut self) -> Result<Vec<Value>> {
         // Publish the lookup tables only after all reads, including blocked
         // conversations and last messages, have succeeded. Rebuild them
         // from storage so removed contacts and groups drop out.
@@ -407,7 +411,7 @@ impl Inbox<'_> {
         Ok(chats)
     }
 
-    async fn load_chats(&mut self, previous_names: &HashMap<String, String>) -> Result<Value> {
+    async fn load_chats(&mut self, previous_names: &HashMap<String, String>) -> Result<Vec<Value>> {
         let counts = self.unread.counts().await?;
         let mut timers = HashMap::new();
         for thread in self.unread.active_contacts().await? {
@@ -465,7 +469,7 @@ impl Inbox<'_> {
             chats.push(json!({"self":thread == &Thread::Contact(ServiceId::Aci(self.me)), "chat":key,"name":self.name(key),"last":last,"unread":unread,"through":through,
                 "timer":timers.get(key).copied().unwrap_or(0)}));
         }
-        Ok(Value::Array(chats))
+        Ok(chats)
     }
 
     async fn visible(&self, thread: &Thread) -> Result<bool> {
@@ -544,7 +548,7 @@ impl Inbox<'_> {
         if !self.visible(&thread).await? {
             if self.threads.remove(&key).is_some() {
                 self.names.remove(&key);
-                emit(json!({"event":"removed", "chat":key}));
+                emit(Event::Removed { chat: key });
             }
             return Ok(());
         }
@@ -590,10 +594,19 @@ impl Inbox<'_> {
             .await
             .map_err(|_| STORAGE)?
             .map_or(0, |(secs, _)| secs);
-        emit(
-            json!({"event":"change","self":thread == Thread::Contact(ServiceId::Aci(self.me)),"chat":key,"name":self.name(&key),"ts":timestamp,
-            "author":author.service_id_string(),"message":msg,"fresh":fresh,"last":last,"unread":unread,"through":through,"timer":timer}),
-        );
+        emit(Event::Change {
+            is_self: thread == Thread::Contact(ServiceId::Aci(self.me)),
+            name: self.name(&key),
+            chat: key,
+            ts: timestamp,
+            author: author.service_id_string(),
+            message: msg.map(Box::new),
+            fresh,
+            last: last.map(Box::new),
+            unread,
+            through,
+            timer,
+        });
         Ok(())
     }
 
@@ -928,7 +941,7 @@ impl Inbox<'_> {
             other => other,
         };
         let result = match command {
-            Command::Refresh => self.refresh().await,
+            Command::Refresh => self.refresh().await.map(Value::Array),
             Command::Info { chat } => self.info(&chat).await,
             Command::Message { chat, target } => {
                 let thread = self.lookup(&chat)?.clone();
@@ -1050,7 +1063,7 @@ pub async fn serve(
                 }
                 Err(message) => {
                     if !std::mem::replace(&mut warned, true) {
-                        emit(json!({"event":"warning","message":message}));
+                        emit(Event::Warning { message });
                     }
                     Some(Duration::from_secs(30))
                 }
@@ -1089,7 +1102,7 @@ pub async fn serve(
                         inbox.expire(now()).await?;
                     }
                     if let Err(message) = inbox.changed(change).await {
-                        emit(json!({"event":"warning","message":message}));
+                        emit(Event::Warning { message });
                     }
                 }
                 request = input.recv() => {

@@ -3,7 +3,7 @@
 
 //! Signal transport and online-only operations.
 use super::{Device, STORAGE};
-use crate::{Command, Result, emit, store::Change};
+use crate::{Command, Result, emit, protocol::Event, store::Change};
 use futures::StreamExt;
 use presage::{
     libsignal_service::{
@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
-fn status(state: &str) {
-    emit(json!({"event":"status","state":state}));
+fn status(state: &'static str) {
+    emit(Event::Status { state });
 }
 
 pub(super) fn phone_reads(content: &Content) -> Vec<(Aci, u64)> {
@@ -62,9 +62,10 @@ fn activity(manager: &Device, content: Content) {
         ContentBody::TypingMessage(t)
             if t.group_id.is_none() && manager.settings().typing_indicators =>
         {
-            emit(
-                json!({"event":"typing","chat":chat,"active":t.action()==typing_message::Action::Started}),
-            );
+            emit(Event::Typing {
+                chat,
+                active: t.action() == typing_message::Action::Started,
+            });
         }
         ContentBody::ReceiptMessage(r) => {
             let read = match r
@@ -110,8 +111,9 @@ pub(super) async fn receive(
                             online.send_replace(true);
                             status("Connected");
                         }
-                        Received::DecryptionError(_) => emit(json!({"event":"warning",
-                            "message":"Decryption failed. Check safety numbers on your phone"})),
+                        Received::DecryptionError(_) => emit(Event::Warning {
+                            message: "Decryption failed. Check safety numbers on your phone",
+                        }),
                         Received::Content(content) => {
                             // Only our own linked devices may request local deletions.
                             if matches!(&content.body, ContentBody::SynchronizeMessage(_))
@@ -125,7 +127,7 @@ pub(super) async fn receive(
                             if !saved.matches(&content)
                                 && let Some(warning) = settings.store().reconcile(&content).await?
                             {
-                                emit(json!({"event":"warning", "message":warning}));
+                                emit(Event::Warning { message: warning });
                             }
                             activity(&settings, *content);
                         }
@@ -226,8 +228,9 @@ async fn send(
         .map_err(|_| "Send timed out. Check the phone before retrying")?
         .map_err(|_| "Send failed or partially delivered. Check connectivity and safety numbers on your phone before retrying")?;
     if lost_timer(timer, &sent.body) {
-        emit(json!({"event":"warning",
-            "message":"Message was sent without the disappearing timer. Delete it if necessary"}));
+        emit(Event::Warning {
+            message: "Message was sent without the disappearing timer. Delete it if necessary",
+        });
     }
     if matches!(&sent.body,ContentBody::DataMessage(d) if d.delete.is_some()) {
         store

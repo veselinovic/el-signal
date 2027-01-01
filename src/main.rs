@@ -16,9 +16,9 @@ use database::Database;
 use directories::BaseDirs;
 use futures::channel::oneshot;
 use presage::{Manager, libsignal_service::configuration::SignalServers, store::StateStore};
-use protocol::{Command, MessageRef, Request, emit, parse, reply};
+use protocol::{Command, Event, MessageRef, Request, emit, parse, reply};
 use qrcode::{Color, QrCode};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     fs::{self, File},
     io::{self, BufRead},
@@ -128,7 +128,10 @@ async fn open(path: &Path, key: &str) -> Result<Database> {
 
 async fn unlock(path: &Path, input: &mut Input) -> Result<Option<(Database, Zeroizing<String>)>> {
     for attempt in 1..=3 {
-        emit(json!({"event":"unlock","protocol":protocol::VERSION,"new":!path.exists()}));
+        emit(Event::Unlock {
+            protocol: protocol::VERSION,
+            new: !path.exists(),
+        });
         let Some(request) = input.recv().await else {
             return Ok(None);
         };
@@ -177,7 +180,9 @@ async fn run(dir: PathBuf, mut input: Input, eof: oneshot::Receiver<()>) -> Resu
             );
             let display = async {
                 let url = rx.await.map_err(|_| "Signal did not issue a QR code")?;
-                emit(json!({"event":"qr","rows":qr(url.as_str())?}));
+                emit(Event::Qr {
+                    rows: qr(url.as_str())?,
+                });
                 Ok(())
             };
             let provision = async {
@@ -234,7 +239,7 @@ async fn run(dir: PathBuf, mut input: Input, eof: oneshot::Receiver<()>) -> Resu
                     .map_err(|_| "Failed to archive unlinked database")?;
             }
         }
-        emit(json!({"event":"unlinked"}));
+        emit(Event::Unlinked);
     }
     Ok(())
 }
@@ -242,7 +247,9 @@ async fn run(dir: PathBuf, mut input: Input, eof: oneshot::Receiver<()>) -> Resu
 fn main() {
     // Keep dependency panic messages (which can contain message data) out of logs.
     std::panic::set_hook(Box::new(|_| {
-        emit(json!({"event":"warning","message":"Internal Signal client error"}))
+        emit(Event::Warning {
+            message: "Internal Signal client error",
+        })
     }));
     let mut args = std::env::args_os().skip(1);
     let arg = args.next();
@@ -260,7 +267,7 @@ fn main() {
     let dir = match data_dir(arg) {
         Ok(dir) => dir,
         Err(message) => {
-            emit(json!({"event":"error","message":message}));
+            emit(Event::Error { message });
             std::process::exit(1);
         }
     };
@@ -280,7 +287,9 @@ fn main() {
                     }
                 }
                 Err(Some(id)) => reply(id, Err("Invalid request")),
-                Err(None) => emit(json!({"event":"warning","message":"Invalid request"})),
+                Err(None) => emit(Event::Warning {
+                    message: "Invalid request",
+                }),
             }
         }
         let _ = end.send(());
@@ -290,7 +299,7 @@ fn main() {
         .build()
         .unwrap();
     if let Err(message) = LocalSet::new().block_on(&runtime, run(dir, rx, eof)) {
-        emit(json!({"event":"error","message":message}));
+        emit(Event::Error { message });
         std::process::exit(1);
     }
 }
@@ -313,6 +322,7 @@ mod tests {
         },
         store::{ContentsStore, MessagesQueryParams, Thread},
     };
+    use serde_json::json;
     use tempfile::tempdir;
 
     fn contact() -> ServiceId {

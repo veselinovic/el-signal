@@ -500,13 +500,13 @@ mod jobs_and_inbox {
             threads: HashMap::new(),
             names: HashMap::new(),
         };
-        assert_eq!(inbox.refresh_event().await["event"], "inbox");
+        assert_eq!(json!(inbox.refresh_event().await)["event"], "inbox");
         let previous = inbox.threads.clone();
         inbox.store.0.clone().close().await.unwrap();
-        assert_eq!(inbox.refresh_event().await["event"], "warning");
+        assert_eq!(json!(inbox.refresh_event().await)["event"], "warning");
         assert_eq!(inbox.threads, previous);
         inbox.store = crate::tests::fixture(dir.path()).await;
-        assert_eq!(inbox.refresh_event().await["event"], "inbox");
+        assert_eq!(json!(inbox.refresh_event().await)["event"], "inbox");
         inbox.store.0.close().await.unwrap();
         unread.close().await.unwrap();
     }
@@ -1356,12 +1356,7 @@ mod expiry_client_tests {
             names: HashMap::new(),
         };
         let chats = inbox.refresh().await.unwrap();
-        let chat = chats
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["chat"] == key.as_str())
-            .unwrap();
+        let chat = chats.iter().find(|c| c["chat"] == key.as_str()).unwrap();
         assert_eq!(chat["timer"], 60);
         let rows = inbox.history(&key, None, 50).await.unwrap();
         assert_eq!(rows[0]["expire_secs"], 60);
@@ -1373,7 +1368,7 @@ mod expiry_client_tests {
             .await;
         assert_eq!(changed.unwrap(), vec![thread.clone()]);
         let event = inbox.timer_event(&thread, 1000, author).await.unwrap();
-        assert_eq!(event.unwrap()["expires_at"], 65_000);
+        assert_eq!(json!(event.unwrap())["expires_at"], 65_000);
         let rows = inbox.history(&key, None, 50).await.unwrap();
         assert_eq!(rows[0]["expires_at"], 65_000);
 

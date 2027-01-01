@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Newline-delimited JSON exchanged over the private Emacs pipe.
+mod event;
+pub use event::Event;
+
 use crate::{Result, outgoing};
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use serde::{Deserialize, Serialize};
@@ -145,12 +148,16 @@ pub enum GroupEdit {
     Revoke { member: String },
 }
 
-pub fn emit(event: Value) {
-    let _ = writeln!(io::stdout().lock(), "{event}");
+fn write_line(value: Value) {
+    let _ = writeln!(io::stdout().lock(), "{value}");
+}
+
+pub fn emit(event: Event) {
+    write_line(json!(event));
 }
 
 pub fn reply(id: u64, result: Result<Value>) {
-    emit(match result {
+    write_line(match result {
         Ok(value) => json!({"id":id,"result":value}),
         Err(error) => json!({"id":id,"error":error}),
     });
