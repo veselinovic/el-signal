@@ -326,9 +326,11 @@ impl Plan {
             device.notify_group_change(context, peers, next_timestamp()),
         )
         .await;
-        Ok(
-            json!({"chat":id(&Thread::Group(key)),"notified":matches!(sent,Ok(Ok(()))),"pending":pending}),
-        )
+        Ok(json!({
+            "chat": id(&Thread::Group(key)),
+            "notified": matches!(sent, Ok(Ok(()))),
+            "pending": pending,
+        }))
     }
 
     async fn apply(
@@ -490,7 +492,13 @@ mod tests {
     #[test]
     fn group_wire_requires_explicit_clear_and_revision() {
         use crate::protocol::parse;
-        let mut request = json!({"id":1,"op":"update_group","chat":"group-test","revision":0,"change":{"kind":"avatar"}});
+        let mut request = json!({
+            "id": 1,
+            "op": "update_group",
+            "chat": "group-test",
+            "revision": 0,
+            "change": {"kind": "avatar"},
+        });
         assert!(parse(&request.to_string()).is_err());
         request["change"]["kind"] = json!("clear_avatar");
         assert!(matches!(

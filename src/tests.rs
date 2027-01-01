@@ -4,7 +4,7 @@
 use super::*;
 use presage::{
     libsignal_service::{
-        content::{Content, Metadata},
+        content::{Content, ContentBody, Metadata},
         prelude::Uuid,
         protocol::{Aci, ServiceId},
     },
@@ -155,9 +155,13 @@ async fn upgrade_keeps_message_authors_unread_sequences_and_feedback() {
          INSERT INTO el_signal_unread SELECT 42,thread_id,ts FROM thread_messages;
          CREATE TABLE el_signal_feedback(thread_id INTEGER,ts INTEGER,actor TEXT,
             emoji TEXT,reaction_ts INTEGER,receipt INTEGER,PRIMARY KEY(thread_id,ts,actor));
-         INSERT INTO el_signal_feedback SELECT thread_id,ts,sender_service_id,'👍',1234,0 FROM thread_messages;
-         CREATE INDEX el_signal_thread_latest ON thread_messages(thread_id,ts);"
-    ).execute(&mut connection).await.unwrap();
+         INSERT INTO el_signal_feedback
+         SELECT thread_id,ts,sender_service_id,'👍',1234,0 FROM thread_messages;
+         CREATE INDEX el_signal_thread_latest ON thread_messages(thread_id,ts);",
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
     // Force a failure after the original message table has been replaced.
     // Both the schema and the data must still be usable on the next attempt.
     sqlx::query("CREATE TABLE el_signal_old_feedback (reserved INTEGER)")
@@ -212,9 +216,16 @@ fn invalid_requests_keep_their_id_when_possible() {
 fn preview_request_uses_message_and_attachment_index() {
     let req: Request =
         serde_json::from_str(r#"{"id":1,"op":"preview","chat":"abc","ts":42,"index":1}"#).unwrap();
-    assert!(
-        matches!(req.command, Command::Preview { chat, ts: MessageRef::Timestamp(42), index: 1, animate: false, ffmpeg: None } if chat == "abc")
-    );
+    assert!(matches!(
+        req.command,
+        Command::Preview {
+            chat,
+            ts: MessageRef::Timestamp(42),
+            index: 1,
+            animate: false,
+            ffmpeg: None,
+        } if chat == "abc"
+    ));
 }
 
 #[test]
@@ -428,9 +439,7 @@ async fn timeline_edits_duplicates_and_deletes() {
         .collect::<std::result::Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(messages.len(), 1);
-    assert!(
-        matches!(&messages[0].body,presage::libsignal_service::content::ContentBody::DataMessage(d) if d.body()=="updated")
-    );
+    assert!(matches!(&messages[0].body, ContentBody::DataMessage(d) if d.body() == "updated"));
     assert!(store.delete_message(&thread, 1000).await.unwrap());
     assert!(store.message(&thread, 1000).await.unwrap().is_none());
     store.close().await.unwrap();

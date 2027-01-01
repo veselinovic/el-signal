@@ -122,7 +122,8 @@ impl Database {
                 thread_id INTEGER NOT NULL, ts INTEGER NOT NULL, author TEXT NOT NULL,
                 actor TEXT NOT NULL, version INTEGER NOT NULL, mask INTEGER NOT NULL,
                 PRIMARY KEY(thread_id,ts,author,actor),
-                FOREIGN KEY(thread_id,ts,author) REFERENCES thread_messages(thread_id,ts,sender_service_id)
+                FOREIGN KEY(thread_id,ts,author)
+                    REFERENCES thread_messages(thread_id,ts,sender_service_id)
                     ON DELETE CASCADE
              );
              CREATE TABLE IF NOT EXISTS el_signal_deleted (
@@ -555,7 +556,9 @@ impl Database {
                     -- A clock running ahead must not extend a message's life.
                     CASE WHEN ?13 IS NOT NULL THEN MIN(?15, COALESCE(?14,
                         CASE WHEN ?3=(SELECT aci FROM el_signal_self WHERE id=1) THEN ?2 END)) END
-                 WHERE NOT EXISTS (SELECT 1 FROM el_signal_deleted WHERE thread_id=?1 AND ts=?2 AND author=?3)
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM el_signal_deleted WHERE thread_id=?1 AND ts=?2 AND author=?3
+                 )
                  ON CONFLICT(thread_id,ts,sender_service_id) DO NOTHING",
             )
             .bind(id)
@@ -575,7 +578,8 @@ impl Database {
             .bind(chrono::Utc::now().timestamp_millis())
             .execute(&mut *tx)
             .await?
-            .rows_affected() != 0
+            .rows_affected()
+                != 0
         };
         tx.commit().await?;
         Ok(changed)

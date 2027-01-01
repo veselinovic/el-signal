@@ -129,10 +129,18 @@ impl Inbox<'_> {
             .iter()
             .map(|m| json!({"person":self.person(m.aci.into()), "ts":m.timestamp}))
             .collect();
-        json!({"kind":"group", "me":self.me.service_id_string(), "has_image":!group.avatar.is_empty(),
-               "name":group.title, "description":group.description,
-               "revision":group.revision, "permissions":group.access_control,
-               "timer":group.disappearing_messages_timer.map(|t| t.duration),
-               "members":members, "invited":invited, "requests":requests})
+        json!({
+            "kind": "group",
+            "me": self.me.service_id_string(),
+            "has_image": !group.avatar.is_empty(),
+            "name": group.title,
+            "description": group.description,
+            "revision": group.revision,
+            "permissions": group.access_control,
+            "timer": group.disappearing_messages_timer.map(|t| t.duration),
+            "members": members,
+            "invited": invited,
+            "requests": requests,
+        })
     }
 }

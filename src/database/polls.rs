@@ -56,9 +56,14 @@ impl Database {
         };
         let rows = sqlx::query_as::<_, (String, u32, i64)>(
             "SELECT actor,version,mask FROM el_signal_ballot
-             WHERE thread_id=(SELECT id FROM threads WHERE group_master_key=?) AND ts=? AND author=?",
+             WHERE thread_id=(SELECT id FROM threads WHERE group_master_key=?)
+               AND ts=? AND author=?",
         )
-            .bind(crate::unread::keys(thread).1).bind(ts).bind(author).fetch_all(&self.messages).await?;
+        .bind(crate::unread::keys(thread).1)
+        .bind(ts)
+        .bind(author)
+        .fetch_all(&self.messages)
+        .await?;
         let me = me.service_id_string();
         for (actor, version, mask) in rows {
             if actor.is_empty() {
@@ -97,13 +102,23 @@ impl Database {
              SELECT thread_id,ts,sender_service_id,?4,?5,?6 FROM thread_messages
              WHERE thread_id=(SELECT id FROM threads WHERE group_master_key=?1)
                AND ts=?2 AND sender_service_id=?3
-               AND NOT EXISTS (SELECT 1 FROM el_signal_ballot b WHERE b.thread_id=thread_messages.thread_id
-                               AND b.ts=?2 AND b.author=?3 AND b.actor='')
-             ON CONFLICT(thread_id,ts,author,actor) DO UPDATE SET version=excluded.version,mask=excluded.mask
+               AND NOT EXISTS (
+                   SELECT 1 FROM el_signal_ballot b
+                   WHERE b.thread_id=thread_messages.thread_id
+                     AND b.ts=?2 AND b.author=?3 AND b.actor=''
+               )
+             ON CONFLICT(thread_id,ts,author,actor) DO UPDATE
+             SET version=excluded.version,mask=excluded.mask
              WHERE excluded.version>version",
         )
-            .bind(crate::unread::keys(thread).1).bind(ts as i64).bind(author.service_id_string())
-            .bind(actor).bind(version).bind(mask).execute(&self.messages).await?;
+        .bind(crate::unread::keys(thread).1)
+        .bind(ts as i64)
+        .bind(author.service_id_string())
+        .bind(actor)
+        .bind(version)
+        .bind(mask)
+        .execute(&self.messages)
+        .await?;
         Ok(result.rows_affected() > 0)
     }
 }

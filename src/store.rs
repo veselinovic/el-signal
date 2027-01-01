@@ -256,10 +256,22 @@ impl ContentsStore for ChatStore {
         group_avatar(&self, key: GroupMasterKeyBytes, path: &str) -> Option<AvatarBytes>;
         upsert_profile_key(&mut self, uuid: &Uuid, key: ProfileKey) -> bool;
         profile_key(&self, id: &ServiceId) -> Option<ProfileKey>;
-        save_profile(&mut self, uuid: Uuid, key: ProfileKey, profile: Profile, at: DateTime<Utc>) -> ();
+        save_profile(
+            &mut self,
+            uuid: Uuid,
+            key: ProfileKey,
+            profile: Profile,
+            at: DateTime<Utc>
+        ) -> ();
         profile(&self, uuid: Uuid, key: ProfileKey) -> Option<Profile>;
         profile_fetched_at(&self, uuid: Uuid, key: ProfileKey) -> Option<DateTime<Utc>>;
-        save_profile_avatar(&mut self, uuid: Uuid, key: ProfileKey, path: &str, avatar: &AvatarBytes) -> ();
+        save_profile_avatar(
+            &mut self,
+            uuid: Uuid,
+            key: ProfileKey,
+            path: &str,
+            avatar: &AvatarBytes
+        ) -> ();
         profile_avatar(&self, uuid: Uuid, key: ProfileKey, path: &str) -> Option<AvatarBytes>;
         add_sticker_pack(&mut self, pack: &StickerPack) -> ();
         sticker_pack(&self, id: &[u8]) -> Option<StickerPack>;
@@ -493,7 +505,8 @@ impl ChatStore {
                 }
                 Err(_) => {
                     return Ok(Some(
-                        "Message could not be saved. Check local storage and read the message on your phone",
+                        "Message could not be saved. Check local storage \
+                         and read the message on your phone",
                     ));
                 }
             }

@@ -411,9 +411,10 @@ mod feedback_tests {
         assert_eq!(rows[0]["quote"]["sender"], "Anna");
         assert_eq!(rows[0]["text"], "reply");
         let stored = inbox.store.message(&thread, 2000).await.unwrap().unwrap();
-        assert!(
-            matches!(stored.body,ContentBody::DataMessage(d) if d.quote.as_ref().unwrap().text.is_none())
-        );
+        assert!(matches!(
+            stored.body,
+            ContentBody::DataMessage(d) if d.quote.as_ref().unwrap().text.is_none()
+        ));
         let mut edit = msg.clone();
         edit.metadata.client_timestamp = chrono::DateTime::from_timestamp_millis(2500).unwrap();
         edit.body = presage::proto::EditMessage {

@@ -97,8 +97,9 @@ impl Unread {
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await.map_err(|_| ERROR)?;
         // Validate even if a migration renamed columns in existing triggers.
         sqlx::query(
-            "SELECT t.id, t.recipient_id, t.group_master_key, m.ts, m.sender_service_id, m.content_body
-            FROM threads t JOIN thread_messages m ON m.thread_id=t.id LIMIT 0",
+            "SELECT t.id, t.recipient_id, t.group_master_key,
+                    m.ts, m.sender_service_id, m.content_body
+             FROM threads t JOIN thread_messages m ON m.thread_id=t.id LIMIT 0",
         )
         .execute(&mut *tx)
         .await
@@ -118,11 +119,15 @@ impl Unread {
              END;
              CREATE TRIGGER el_signal_removal AFTER DELETE ON thread_messages
              BEGIN
-                DELETE FROM el_signal_unread WHERE thread_id=OLD.thread_id AND ts=OLD.ts AND author=OLD.sender_service_id;
-                DELETE FROM el_signal_feedback WHERE thread_id=OLD.thread_id AND ts=OLD.ts AND author=OLD.sender_service_id;
+                DELETE FROM el_signal_unread
+                 WHERE thread_id=OLD.thread_id AND ts=OLD.ts AND author=OLD.sender_service_id;
+                DELETE FROM el_signal_feedback
+                 WHERE thread_id=OLD.thread_id AND ts=OLD.ts AND author=OLD.sender_service_id;
              END;",
         )
-        .execute(&mut *tx).await.map_err(|_| ERROR)?;
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ERROR)?;
         sqlx::query("INSERT OR REPLACE INTO el_signal_self(id, aci) VALUES(1, ?)")
             .bind(ServiceId::Aci(me).service_id_string())
             .execute(&mut *tx)
@@ -138,7 +143,10 @@ impl Unread {
         let rows = sqlx::query_as::<_, (Option<Uuid>, Option<Vec<u8>>, i64, String, Vec<u8>)>(
             "SELECT t.recipient_id,t.group_master_key,m.ts,m.sender_service_id,m.content_body
              FROM threads t CROSS JOIN thread_messages m ON m.thread_id=t.id
-               AND m.rowid=(SELECT rowid FROM thread_messages WHERE thread_id=t.id ORDER BY ts DESC,sender_service_id DESC LIMIT 1)",
+               AND m.rowid=(
+                   SELECT rowid FROM thread_messages WHERE thread_id=t.id
+                   ORDER BY ts DESC,sender_service_id DESC LIMIT 1
+               )",
         )
         .fetch_all(&mut self.0)
         .await
@@ -178,7 +186,8 @@ impl Unread {
         let rows = sqlx::query_as::<_, (Option<Uuid>, Option<Vec<u8>>, String, i64, i64)>(
             "SELECT t.recipient_id, t.group_master_key, m.sender_service_id, COUNT(*), MAX(u.seq)
              FROM el_signal_unread u JOIN threads t ON t.id=u.thread_id
-             JOIN thread_messages m ON m.thread_id=u.thread_id AND m.ts=u.ts AND m.sender_service_id=u.author
+             JOIN thread_messages m ON m.thread_id=u.thread_id
+              AND m.ts=u.ts AND m.sender_service_id=u.author
              GROUP BY u.thread_id",
         )
         .fetch_all(&mut self.0)
@@ -236,7 +245,9 @@ impl Unread {
                 let started = sqlx::query_as::<_, (i64, String)>(
                     "UPDATE thread_messages SET el_signal_expire_start=?1
                      WHERE el_signal_expire_secs IS NOT NULL AND el_signal_expire_start IS NULL
-                     AND thread_id=(SELECT id FROM threads WHERE recipient_id=?2 OR group_master_key=?3)
+                     AND thread_id=(
+                         SELECT id FROM threads WHERE recipient_id=?2 OR group_master_key=?3
+                     )
                      AND (ts,sender_service_id) IN (SELECT ts,author FROM el_signal_unread
                         WHERE thread_id=thread_messages.thread_id AND seq<=?4)
                      RETURNING ts,sender_service_id",
@@ -401,9 +412,11 @@ impl Unread {
         let (user, group) = keys(thread);
         let result = sqlx::query(
             "INSERT INTO el_signal_feedback(thread_id,ts,author,actor,reaction_ts,emoji)
-            SELECT m.thread_id,m.ts,m.sender_service_id,?,?,? FROM thread_messages m JOIN threads t ON t.id=m.thread_id
+            SELECT m.thread_id,m.ts,m.sender_service_id,?,?,?
+            FROM thread_messages m JOIN threads t ON t.id=m.thread_id
             WHERE (t.recipient_id=? OR t.group_master_key=?) AND m.ts=? AND m.sender_service_id=?
-            ON CONFLICT(thread_id,ts,author,actor) DO UPDATE SET emoji=excluded.emoji,reaction_ts=excluded.reaction_ts
+            ON CONFLICT(thread_id,ts,author,actor) DO UPDATE
+            SET emoji=excluded.emoji,reaction_ts=excluded.reaction_ts
             WHERE excluded.reaction_ts > reaction_ts",
         )
         .bind(actor.service_id_string())
@@ -455,7 +468,8 @@ impl Unread {
         let (user, group) = keys(thread);
         let result = sqlx::query(
             "INSERT INTO el_signal_feedback(thread_id,ts,author,actor,receipt)
-            SELECT m.thread_id,m.ts,m.sender_service_id,?,? FROM thread_messages m JOIN threads t ON t.id=m.thread_id
+            SELECT m.thread_id,m.ts,m.sender_service_id,?,?
+            FROM thread_messages m JOIN threads t ON t.id=m.thread_id
             WHERE (t.recipient_id=? OR t.group_master_key=?) AND m.ts=?
             AND m.sender_service_id=(SELECT aci FROM el_signal_self WHERE id=1)
             ON CONFLICT(thread_id,ts,author,actor) DO UPDATE SET receipt=excluded.receipt

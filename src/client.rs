@@ -461,8 +461,15 @@ impl Inbox<'_> {
             let last = latest.get(thread)?.map(|(ts, sender, data)| {
                 Self::message_data(self.me, &self.names, ts, sender, data)
             });
-            chats.push(json!({"self":thread == &Thread::Contact(ServiceId::Aci(self.me)), "chat":key,"name":self.name(key),"last":last,"unread":unread,"through":through,
-                "timer":timers.get(key).copied().unwrap_or(0)}));
+            chats.push(json!({
+                "self": thread == &Thread::Contact(ServiceId::Aci(self.me)),
+                "chat": key,
+                "name": self.name(key),
+                "last": last,
+                "unread": unread,
+                "through": through,
+                "timer": timers.get(key).copied().unwrap_or(0),
+            }));
         }
         Ok(chats)
     }
@@ -687,7 +694,9 @@ pub async fn serve(
                 () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
                 Some((done, result)) = jobs.next() => {
                     match done {
-                        Reply::Request(Some(id)) => reply(id, result.map_err(|error| error.message())),
+                        Reply::Request(Some(id)) => {
+                            reply(id, result.map_err(|error| error.message()));
+                        }
                         Reply::Group(id) => {
                             // Publish new IDs and any intervening server edits before the callback.
                             emit(inbox.refresh_event().await);
@@ -712,8 +721,8 @@ pub async fn serve(
                     }
                 }
                 request = input.recv() => {
-                    let Some(req) = request else {return Ok(false)};
-                    let unlink = matches!(req.command,Command::Unlink);
+                    let Some(req) = request else { return Ok(false) };
+                    let unlink = matches!(req.command, Command::Unlink);
                     let id = req.id;
                     // The computer may have slept since the last check. The
                     // loop reports a failure on its next round.
@@ -724,8 +733,8 @@ pub async fn serve(
                         Err(error) => Err(error),
                     };
                     let done = unlink && result.is_ok();
-                    reply(id,result);
-                    if done {return Ok(true)}
+                    reply(id, result);
+                    if done { return Ok(true) }
                 }
             }
         }

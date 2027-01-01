@@ -7,26 +7,27 @@ publish = false
 
 [dependencies]
 base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-libsqlite3-sys = { version = "0.36", default-features = false }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "uuid"] }
-presage = { git = "https://github.com/veselinovic/presage", branch = "el-signal" }
-presage-store-sqlite = { git = "https://github.com/veselinovic/presage", branch = "el-signal" }
-tokio = { version = "1", features = ["rt","macros","sync","time","io-util","io-std","process"] }
-futures = "0.3"
-prost = "0.14"
-rand = "0.9"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-qrcode = { version = "0.14", default-features = false }
-sha2 = "0.10"
-zeroize = "1"
-directories = "6"
 chrono = "0.4"
+directories = "6"
+futures = "0.3"
+image = { default-features = false, features = ["png", "jpeg", "gif", "webp"], version = "0.25" }
+libsqlite3-sys = { default-features = false, version = "0.36" }
+presage = { branch = "el-signal", git = "https://github.com/veselinovic/presage" }
+presage-store-sqlite = { branch = "el-signal", git = "https://github.com/veselinovic/presage" }
+prost = "0.14"
+qrcode = { default-features = false, version = "0.14" }
+rand = "0.9"
+reqwest = { default-features = false, version = "0.13" }
+serde = { features = ["derive"], version = "1" }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { default-features = false, features = ["runtime-tokio", "sqlite", "uuid"], version = "0.9" }
 tempfile = "3"
-reqwest = { version = "0.13", default-features = false }
+zeroize = "1"
 
-[dev-dependencies]
+[dependencies.tokio]
+features = ["rt", "macros", "sync", "time", "io-util", "io-std", "process"]
+version = "1"
 
 [profile.dev.package.libcrux-ml-kem]
 opt-level = 3
@@ -40,5 +41,6 @@ strip = "none"
 [profile.release.build-override]
 strip = "none"
 
-[patch.crates-io]
-libsqlite3-sys = { git = "https://github.com/whisperfish/rusqlite", branch = "sqlcipher-custom-crypto" }
+[patch.crates-io.libsqlite3-sys]
+branch = "sqlcipher-custom-crypto"
+git = "https://github.com/whisperfish/rusqlite"

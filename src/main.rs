@@ -118,7 +118,9 @@ fn migrate(old: &Path, new: &Path) -> Result<()> {
         .mode(0o700)
         .create(parent)
         .map_err(|_| "Cannot create Signal data parent")?;
-    fs::rename(old, new).map_err(|_| "Cannot move the device atomically. Use the legacy directory on its original filesystem")
+    fs::rename(old, new).map_err(|_| {
+        "Cannot move the device atomically. Use the legacy directory on its original filesystem"
+    })
 }
 
 async fn open(path: &Path, key: &str) -> Result<Database> {

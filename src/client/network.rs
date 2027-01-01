@@ -226,7 +226,10 @@ async fn send(
     let sent = timeout(Duration::from_secs(60), send)
         .await
         .map_err(|_| "Send timed out. Check the phone before retrying")?
-        .map_err(|_| "Send failed or partially delivered. Check connectivity and safety numbers on your phone before retrying")?;
+        .map_err(|_| {
+            "Send failed or partially delivered. Check connectivity and safety numbers \
+             on your phone before retrying"
+        })?;
     if lost_timer(timer, &sent.body) {
         emit(Event::Warning {
             message: "Message was sent without the disappearing timer. Delete it if necessary",
