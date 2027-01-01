@@ -1210,14 +1210,17 @@ emoji are accepted as well."
 
 (defvar-keymap el-signal-info-mode-map
   :parent special-mode-map
+  "a" #'el-signal-open-avatar
   "e" #'el-signal-edit-group
   "g" #'el-signal-info
   "q" (lambda () (interactive) (quit-window t)))
 
 (define-derived-mode el-signal-info-mode special-mode "Signal Info"
-  "View local conversation details.  Press g to refresh and q to return."
+  "View conversation details.
+Press a for the avatar, g to refresh and q to return."
   (el-signal--private)
   (el-signal--style)
+  (add-hook 'kill-buffer-hook #'el-signal--close-original nil t)
   (visual-line-mode 1))
 
 (defun el-signal--info-field (label value)
@@ -1231,6 +1234,30 @@ emoji are accepted as well."
     (if (equal name id) id (format "%s  [%s]" name id))))
 
 (defvar-local el-signal--group-info nil)
+
+(defun el-signal-open-avatar ()
+  "Open the contact or group avatar at its original size from Signal Info."
+  (interactive)
+  (unless (derived-mode-p 'el-signal-info-mode) (user-error "Open Signal Info first"))
+  (unless (display-images-p) (user-error "This display cannot show images"))
+  (when (and el-signal--group-info (not (alist-get 'has_image el-signal--group-info)))
+    (user-error "This group has no image"))
+  (let ((buf (current-buffer))
+        (win (selected-window))
+        (tick (buffer-chars-modified-tick)))
+    (message "Signal: loading avatar…")
+    (el-signal--request
+     "open_avatar" `((chat . ,el-signal--chat))
+     (lambda (data err)
+       ;; The same Info buffer can be refreshed or reused for another chat.
+       (when (and (not err) (window-live-p win) (eq (window-buffer win) buf)
+                  (= tick (buffer-chars-modified-tick buf)))
+         (with-current-buffer buf
+           (if (not data)
+               (message "Signal: avatar unavailable")
+             (condition-case nil
+                 (el-signal--show-original win nil data)
+               (error (message "Signal: cannot display avatar"))))))))))
 
 (defun el-signal--group-title (&optional current)
   (let ((title (string-trim (read-string "Group name: " current t))))
@@ -1424,11 +1451,13 @@ emoji are accepted as well."
   (let* ((group (equal (alist-get 'kind info) "group"))
          (timer (alist-get 'timer info))
          (last (alist-get 'last (gethash key el-signal--chats))))
-    (when-let* ((inbox (el-signal--current-inbox))
-                (avatar (gethash key (buffer-local-value 'el-signal--avatars inbox)))
-                ((consp avatar)))
-      (insert-image avatar)
-      (insert "  "))
+    (when (and (display-images-p) (or (not group) (alist-get 'has_image info)))
+      (let* ((inbox (el-signal--current-inbox))
+             (avatar (and inbox (gethash key (buffer-local-value 'el-signal--avatars inbox)))))
+        (insert-text-button "View avatar" 'display (and (consp avatar) avatar)
+                            'action (lambda (_) (el-signal-open-avatar))
+                            'help-echo "Open avatar at original size (a)")
+        (insert "  ")))
     (insert (propertize (el-signal--label (alist-get 'name info)) 'face 'el-signal-title)
             (if group "  ·  Group\n\n" "  ·  Contact\n\n"))
     (el-signal--info-field (cond (group "Local group ID")
@@ -1461,6 +1490,7 @@ With a prefix argument, choose from all synchronized conversations."
       (with-current-buffer el-signal--info-buffer (el-signal-info-mode)))
     (let ((buf el-signal--info-buffer))
       (with-current-buffer buf
+        (el-signal--close-original)
         (setq el-signal--chat key el-signal--group-info nil)
         (let ((inhibit-read-only t))
           (erase-buffer)

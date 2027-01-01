@@ -85,6 +85,7 @@ Run `M-x el-signal` to start or return to the inbox. The helper uses a private s
 | Inbox | `C` | Create a group |
 | Group info | `e` | Edit group details, image or membership |
 | Inbox or chat | `i` in the inbox, `C-c i` in a chat | Show contact or group details |
+| Info | `a` | Open the full-size contact photo or group image |
 | Info | `g`, `q` | Refresh local details, close and return |
 | Chat | `RET`, `C-c C-c` | Insert a newline, send the draft |
 | Chat | `C-c C-b`, `C-c C-p` | Focus the overview, load 50 older messages |
@@ -101,6 +102,8 @@ Run `M-x el-signal` to start or return to the inbox. The helper uses a private s
 Use `M-x el-signal-info` for the current chat or inbox row. Use `C-u M-x el-signal-info` to choose any synchronized contact or group, including those without recent messages. Looking up details from the inbox leaves messages unread.
 
 The view shows what this device has synchronized. Contact details include the service ID, phone number, profile, verification status and shared groups when available. Group details include the description, permissions, members and their roles and labels, pending invitations and join requests. Both views show the disappearing message timer, unread count and time of the last message. The lookup uses local data only. Private keys and group invite passwords stay out of the view.
+
+In graphical Emacs, press `a` or click the avatar in Info to open it at its original size. If the thumbnail hasn't loaded, click **View avatar**. Opening the image can download it from Signal. Press `q` to return to Info.
 
 **Create a group.** While connected, press `C` in the inbox or run `M-x el-signal-create-group`. Enter a name, select contacts one at a time and choose **Done**. You can add a description and image before confirming. You become the admin. Members can edit details and add people. Invite links start disabled. Contacts without an available profile credential receive a pending invitation. Use `c` to reopen a group before it has any messages.
 

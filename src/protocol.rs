@@ -86,6 +86,9 @@ pub enum Command {
     Avatar {
         chat: String,
     },
+    OpenAvatar {
+        chat: String,
+    },
     Preview {
         chat: String,
         ts: MessageRef,

@@ -121,7 +121,8 @@ impl Inbox<'_> {
                     Command::Preview { chat, .. }
                     | Command::OpenImage { chat, .. }
                     | Command::Download { chat, .. }
-                    | Command::Avatar { chat } => (chat, JobKind::Transfer),
+                    | Command::Avatar { chat }
+                    | Command::OpenAvatar { chat } => (chat, JobKind::Transfer),
                     _ => unreachable!(),
                 };
                 let thread = self.lookup(chat)?.clone();

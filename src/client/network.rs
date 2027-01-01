@@ -251,11 +251,15 @@ pub(super) async fn network(
 ) -> Result<Value> {
     match command {
         Command::Send { text, action, .. } => send(manager, thread, text, action).await,
-        Command::Avatar { .. } => {
-            let image = timeout(Duration::from_secs(10), avatar(manager, thread.clone()))
-                .await
-                .ok()
-                .flatten();
+        Command::Avatar { .. } | Command::OpenAvatar { .. } => {
+            let original = matches!(command, Command::OpenAvatar { .. });
+            let image = timeout(
+                Duration::from_secs(10),
+                avatar(manager, thread.clone(), original),
+            )
+            .await
+            .ok()
+            .flatten();
             Ok(json!(image))
         }
         Command::OpenImage { ts, index, .. } => timeout(
@@ -366,7 +370,7 @@ pub(super) async fn network(
     }
 }
 
-async fn avatar(manager: &mut Device, thread: Thread) -> Option<String> {
+async fn avatar(manager: &mut Device, thread: Thread, original: bool) -> Option<String> {
     if manager.store().is_blocked(&thread).await.ok()? {
         return None;
     }
@@ -407,7 +411,7 @@ async fn avatar(manager: &mut Device, thread: Thread) -> Option<String> {
                 .ok()?
         }
     };
-    tokio::task::spawn_blocking(move || crate::outgoing::avatar_png(bytes))
+    tokio::task::spawn_blocking(move || crate::outgoing::avatar_response(bytes, original))
         .await
         .ok()?
         .ok()

@@ -19,7 +19,7 @@
 (declare-function el-signal--save-attachment "el-signal" (ts index))
 
 (defvar-local el-signal--image-owner nil)
-(defvar-local el-signal--original nil "Pair of message key and full-size image buffer.")
+(defvar-local el-signal--original nil "Pair of message key (nil for avatars) and image buffer.")
 (defvar-local el-signal--preview-queue nil)
 (defvar-local el-signal--previews nil
   "Alist mapping (message-key . index) to an image, nil while loading, or `failed'.")
@@ -84,7 +84,7 @@
       (error (setq el-signal--previews (delq entry el-signal--previews))))))
 
 (defun el-signal--close-original ()
-  "Discard the current chat's full-size image."
+  "Discard the current buffer's full-size image."
   (when-let* ((viewer (cdr el-signal--original))
               ((buffer-live-p viewer)))
     (dolist (win (get-buffer-window-list viewer nil t))
@@ -93,14 +93,15 @@
   (setq el-signal--original nil))
 
 (defun el-signal--quit-image ()
-  "Close the image and return to its chat."
+  "Close the image and return to its chat or Info buffer."
   (interactive)
   (if (buffer-live-p el-signal--image-owner)
       (with-current-buffer el-signal--image-owner (el-signal--close-original))
     (kill-current-buffer)))
 
 (defun el-signal--show-original (window ts data)
-  "Display decoded attachment DATA at its original size in WINDOW."
+  "Display base64 DATA at original size in WINDOW.
+TS is the message key, or nil for an avatar."
   (let ((owner (current-buffer))
         (viewer (generate-new-buffer "*Signal image*")))
     (el-signal--close-original)

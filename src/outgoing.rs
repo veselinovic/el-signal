@@ -366,12 +366,15 @@ fn square(image: DynamicImage) -> DynamicImage {
     )
 }
 
-pub fn avatar_png(data: Vec<u8>) -> Result<String> {
+pub fn avatar_response(data: Vec<u8>, original: bool) -> Result<String> {
     if data.len() > MAX_PREVIEW {
         return Err("Avatar exceeds 8 MiB");
     }
     let format = image::guess_format(&data).map_err(|_| "Unknown avatar format")?;
     let image = decode(&data, format)?;
+    if original {
+        return Ok(STANDARD.encode(data));
+    }
     let mut icon = square(image).thumbnail_exact(24, 24).into_rgba8();
     // Soften the outer pixel of the circle against any Emacs theme.
     for (x, y, pixel) in icon.enumerate_pixels_mut() {
@@ -712,6 +715,18 @@ mod tests {
     }
 
     #[test]
+    fn info_avatar_preserves_the_validated_original() {
+        let mut data = Cursor::new(Vec::new());
+        image::RgbImage::new(120, 60)
+            .write_to(&mut data, ImageFormat::Jpeg)
+            .unwrap();
+        let photo = data.into_inner();
+        let encoded = avatar_response(photo.clone(), true).unwrap();
+        assert_eq!(STANDARD.decode(encoded).unwrap(), photo);
+        assert!(avatar_response(b"\xff\xd8\xffinvalid".to_vec(), true).is_err());
+    }
+
+    #[test]
     fn inbox_avatar_is_cropped_and_round() {
         let mut data = Cursor::new(Vec::new());
         let mut photo = image::RgbImage::new(120, 60);
@@ -722,7 +737,7 @@ mod tests {
         }
         photo.write_to(&mut data, ImageFormat::Png).unwrap();
         let bytes = STANDARD
-            .decode(avatar_png(data.into_inner()).unwrap())
+            .decode(avatar_response(data.into_inner(), false).unwrap())
             .unwrap();
         let avatar = image::load_from_memory_with_format(&bytes, ImageFormat::Png)
             .unwrap()
@@ -730,7 +745,7 @@ mod tests {
         assert_eq!(avatar.dimensions(), (24, 24));
         assert_eq!(avatar[(0, 0)][3], 0);
         assert_eq!(avatar[(4, 12)].0, [255, 0, 0, 255]);
-        assert!(avatar_png(b"invalid".to_vec()).is_err());
+        assert!(avatar_response(b"invalid".to_vec(), false).is_err());
     }
 
     #[test]
